@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ConfirmDialog, EmptyState, Icon, IconButton, PageHeader, Pagination, ProgressBar, StatusChip } from "../components/ui";
+import { ConfirmDialog, EmptyState, Icon, IconButton, PageHeader, Pagination, ProgressBar, SearchInput, StatusChip } from "../components/ui";
 import {
   backfillVideos,
   cancelJob,
@@ -201,7 +201,14 @@ export default function JobsPage() {
     const title = j.video?.title;
     const missingMeta = !title;
     return (
-      <tr key={j.job_id}>
+      <tr
+        key={j.job_id}
+        className="row-link"
+        onClick={() => router.push(`/jobs/${j.job_id}`)}
+        tabIndex={0}
+        onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); router.push(`/jobs/${j.job_id}`); } }}
+        aria-label={`Buka detail job ${title ?? j.job_id}`}
+      >
         <td>
           <div className="job-cell">
             {j.video?.thumbnail_url ? (
@@ -234,53 +241,42 @@ export default function JobsPage() {
         </td>
         <td className="cell-sub">{formatTime(j.created_at)}</td>
         <td className="th-right job-actions" onClick={(e) => e.stopPropagation()}>
-          <button type="button" className="btn btn-text btn-sm" onClick={() => router.push(`/jobs/${j.job_id}`)} title="Buka detail">
-            Buka
-          </button>
           {missingMeta && (
-            <button
-              type="button"
-              className="btn btn-table-action"
-              onClick={() => onRefreshMeta(j)}
+            <IconButton
+              icon="refresh"
+              label={`Refresh metadata ${j.job_id}`}
               title="Refresh metadata"
-              aria-label={`Refresh metadata ${j.job_id}`}
-            >
-              <Icon name="refresh" size={16} />
-            </button>
+              variant="secondary"
+              onClick={() => onRefreshMeta(j)}
+            />
           )}
-          <button
-            type="button"
-            className="btn btn-table-action"
-            onClick={() => copyId(j.job_id)}
+          <IconButton
+            icon="copy"
+            label="Salin Job ID"
             title="Salin Job ID"
-            aria-label="Salin Job ID"
-          >
-            <Icon name="copy" size={16} />
-          </button>
+            variant="ghost"
+            onClick={() => copyId(j.job_id)}
+          />
           {!terminal ? (
             <button type="button" className="btn btn-text btn-sm" onClick={() => setConfirm({ kind: "cancel", job: j })} title="Batalkan job">
               Batal
             </button>
           ) : (
             <>
-              <button
-                type="button"
-                className="btn btn-table-action btn-table-accent"
-                onClick={() => setConfirm({ kind: "recreate", job: j })}
+              <IconButton
+                icon="refresh"
+                label={`Recreate ${j.job_id}`}
                 title="Recreate — kurasi ulang dari transkrip tersimpan"
-                aria-label={`Recreate ${j.job_id}`}
-              >
-                <Icon name="refresh" size={16} />
-              </button>
-              <button
-                type="button"
-                className="btn btn-table-action btn-table-danger"
-                onClick={() => setConfirm({ kind: "delete", job: j })}
+                variant="secondary"
+                onClick={() => setConfirm({ kind: "recreate", job: j })}
+              />
+              <IconButton
+                icon="trash"
+                label={`Hapus ${j.job_id}`}
                 title="Hapus job"
-                aria-label={`Hapus ${j.job_id}`}
-              >
-                <Icon name="trash" size={16} />
-              </button>
+                variant="danger"
+                onClick={() => setConfirm({ kind: "delete", job: j })}
+              />
             </>
           )}
         </td>
@@ -321,19 +317,14 @@ export default function JobsPage() {
         }
       />
 
-      <div className="toolbar card">
-        <div className="search">
-          <Icon name="search" size={16} />
-          <input
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            placeholder="Search videos, channels, job ID…"
-            aria-label="Cari video, channel, job ID"
-          />
-          {q && (
-            <IconButton icon="close" label="Bersihkan pencarian" variant="ghost" onClick={() => setQ("")} />
-          )}
-        </div>
+      <div className="toolbar">
+        <SearchInput
+          value={q}
+          onChange={(v) => setQ(v)}
+          onClear={() => { setQ(""); }}
+          placeholder="Cari video, channel, job ID…"
+          ariaLabel="Cari video, channel, job ID"
+        />
         <button
           type="button"
           className={`btn btn-tonal btn-sm${hasActiveFilter ? " btn-filter-on" : ""}`}

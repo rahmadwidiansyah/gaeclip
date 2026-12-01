@@ -193,9 +193,19 @@ def resolve_output_fps(path: Path, mode: str = "source",
 def run_command(args: list[str], timeout: int = 600) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(args, check=True, capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        detail = getattr(exc, "stderr", "") or str(exc)
-        raise ExternalCommandError(f"External command failed: {detail[-1000:]}") from exc
+    except subprocess.CalledProcessError as exc:
+        stderr = (exc.stderr or "").strip()
+        code = exc.returncode
+        status = f"exit={code} signal={-code}" if code < 0 else f"exit={code}"
+        # Keep both ends: the fatal line is often near the start while the
+        # encoder queue warnings sit at the end (OOM kills print no fatal
+        # line at all, so the signal is the only honest clue).
+        detail = f"{stderr[:600]}\n…\n{stderr[-800:]}" if len(stderr) > 1400 else stderr
+        raise ExternalCommandError(f"External command failed ({status}): {detail}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ExternalCommandError(f"External command timed out after {timeout}s") from exc
+    except OSError as exc:
+        raise ExternalCommandError(f"External command could not start: {exc}") from exc
 
 
 def render_static_vertical(
@@ -240,14 +250,25 @@ def render_static_vertical(
     )
     tail = f",{_subtitle_filter(subtitles)}" if subtitles is not None else ""
     use_avatar = False
+    bg_args: list[str] = []
+    bg_input = None
     if branding is not None:
         from .branding import build_brand_chains, plan_needs_avatar_input, resolve_brand_font
 
         use_avatar = plan_needs_avatar_input(branding)
+        if branding.bg_blur:
+            bg_start, bg_end = branding.window
+            bg_input = f"[{2 if use_avatar else 1}:v]"
+            bg_args = [
+                "-ss", f"{start + bg_start:.3f}",
+                "-t", f"{max(0.1, bg_end - bg_start):.3f}",
+                "-i", str(source),
+            ]
         vf = build_brand_chains(
             vf_base, branding, tail, resolve_brand_font(), duration,
             avatar_src="[1:v]" if use_avatar else None,
-            in_label="[0:v]" if use_avatar else "[in]",
+            in_label="[0:v]" if (use_avatar or bg_input) else "[in]",
+            bg_input=bg_input,
         )
     else:
         vf = vf_base + tail
@@ -255,12 +276,14 @@ def render_static_vertical(
     if use_avatar:
         assert branding is not None and branding.avatar_path is not None
         cmd += ["-loop", "1", "-framerate", str(fps), "-i", str(branding.avatar_path)]
+    cmd += bg_args
     cmd += ["-t", f"{duration:.3f}"]
-    if use_avatar:
+    if use_avatar or bg_input:
         cmd += ["-filter_complex", vf, "-map", "[vout]", "-map", "0:a?"]
     else:
         cmd += ["-vf", vf]
     run_command(cmd + [
+        "-filter_threads", "2", "-threads", "4",
         "-c:v", "libx264",
         "-preset", preset, "-crf", str(crf),
         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", AUDIO_BITRATE,
@@ -465,6 +488,7 @@ def render_dynamic_vertical(
             assert branding.avatar_path is not None
             cmd += ["-loop", "1", "-framerate", str(fps), "-i", str(branding.avatar_path)]
     run_command(cmd + [
+        "-filter_threads", "2", "-threads", "4",
         "-filter_complex", ";".join(filters),
         "-map", "[vout]", "-map", "[aout]",
         "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
@@ -561,6 +585,7 @@ def render_trajectory_vertical(
     crf: int | None = None,
     cmdfile: Path | None = None,
     branding: Any | None = None,
+    cmd_fps: float | None = None,
 ) -> Path:
     """Single-pass smooth crop render. ``keyframes`` are normalized
     (t, cx, cy, w, h, scene); they are sampled at every OUTPUT frame
@@ -592,7 +617,11 @@ def render_trajectory_vertical(
     span_end = duration if duration is not None else keyframes[-1][0]
     span_start = keyframes[0][0]
     span = max(0.1, span_end - span_start)
-    sampled = sample_keyframes(keyframes, fps, span, src_w, src_h)
+    # Crop commands at 10 Hz are enough for speaker-follow (segments switch
+    # on ~0.5 s boundaries) and cut the sendcmd graph from ~24k commands at
+    # 50 fps to ~5k, which was a measurable memory/queue cost on long clips.
+    command_rate = min(fps, max(1.0, cmd_fps if cmd_fps else 10.0))
+    sampled = sample_keyframes(keyframes, command_rate, span, src_w, src_h)
     # Rebase command timestamps to the section (keyframes are section-relative).
     t0, x0, y0, w0, h0 = sampled[0]
     cmd_path = cmdfile or output.with_name(f"{output.stem}_crop.txt")
@@ -604,14 +633,25 @@ def render_trajectory_vertical(
     )
     tail = f",{_subtitle_filter(subtitles)}" if subtitles is not None else ""
     use_avatar = False
+    bg_args: list[str] = []
+    bg_input = None
     if branding is not None:
         from .branding import build_brand_chains, plan_needs_avatar_input, resolve_brand_font
 
         use_avatar = plan_needs_avatar_input(branding)
+        if branding.bg_blur:
+            bg_start, bg_end = branding.window
+            bg_input = f"[{2 if use_avatar else 1}:v]"
+            bg_args = [
+                "-ss", f"{bg_start:.3f}",
+                "-t", f"{max(0.1, bg_end - bg_start):.3f}",
+                "-i", str(source),
+            ]
         vf = build_brand_chains(
             vf_base, branding, tail, resolve_brand_font(), span,
             avatar_src="[1:v]" if use_avatar else None,
-            in_label="[0:v]" if use_avatar else "[in]",
+            in_label="[0:v]" if (use_avatar or bg_input) else "[in]",
+            bg_input=bg_input,
         )
     else:
         vf = vf_base + tail
@@ -620,12 +660,14 @@ def render_trajectory_vertical(
     if use_avatar:
         assert branding is not None and branding.avatar_path is not None
         cmd += ["-loop", "1", "-framerate", str(fps), "-i", str(branding.avatar_path)]
-    cmd += ["-filter_complex" if use_avatar else "-vf", vf]
-    if use_avatar:
+    cmd += bg_args
+    cmd += ["-filter_complex" if use_avatar or bg_input else "-vf", vf]
+    if use_avatar or bg_input:
         cmd += ["-map", "[vout]", "-map", "0:a?"]
     else:
         cmd += ["-map", "0:v:0", "-map", "0:a?"]
     run_command(cmd + [
+        "-filter_threads", "2", "-threads", "4",
         "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", AUDIO_BITRATE,
         "-movflags", "+faststart",

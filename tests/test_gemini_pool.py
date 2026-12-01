@@ -137,7 +137,8 @@ class PoolBasicsTests(unittest.TestCase):
             make_providers({"p1": (["a", "b"], 1)}),
             {("p1", "a"): [503, 503, 503], ("p1", "b"): ["ok"]}, calls)
         self.assertEqual(resp, "WIN:p1/b")
-        self.assertEqual(len([c for c in calls if c[:2] == ("p1", "a")]), 3)
+        # First pass reaches every model before any model is retried.
+        self.assertEqual([c[:2] for c in calls], [("p1", "a"), ("p1", "b")])
 
     def test_6_no_retry_on_429_failover(self):
         # Quota never recovers in seconds: 429 fails over immediately
@@ -491,7 +492,8 @@ class IntegrationTests(unittest.TestCase):
                                   retry_max_delay_ms=5, max_attempts=40))
         report = ctx.exception.report
         self.assertIn("p1:", report)
-        self.assertIn("Final fallback", report)
+        self.assertIn("503x9", report)
+        self.assertIn("No provider succeeded.", report)
         # Auth pair attempted once, never looped.
         self.assertEqual(len([c for c in calls if c[:2] == ("p3", "a")]), 1)
 
@@ -598,6 +600,65 @@ class AutoModeTests(unittest.TestCase):
             calls, config=PoolConfig(max_attempts=9))
         self.assertEqual(resp, "WIN:p1/gemini-b")
         self.assertEqual(meta["provider_id"], "p1")
+
+
+class ManualClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+class FairBudgetTests(unittest.TestCase):
+    def test_all_providers_get_a_first_attempt_before_retries(self):
+        calls = []
+        providers = make_providers({"p1": (["a", "b"], 1),
+                                    "p2": (["a", "b"], 2),
+                                    "p3": (["a", "b"], 3)})
+        plan = {("p1", "a"): [503], ("p1", "b"): [503],
+                ("p2", "a"): [503], ("p2", "b"): [503],
+                ("p3", "a"): ["ok"]}
+        (resp, meta), _ = run_pool(
+            providers, plan, calls,
+            config=PoolConfig(retry_max_attempts=2, retry_base_delay_ms=1,
+                              max_attempts=30))
+        self.assertEqual(resp, "WIN:p3/a")
+        self.assertEqual([c[:2] for c in calls][:5],
+                         [("p1", "a"), ("p1", "b"), ("p2", "a"), ("p2", "b"),
+                          ("p3", "a")])
+        self.assertEqual(meta["provider_id"], "p3")
+
+    def test_wall_clock_budget_stops_before_the_next_attempt(self):
+        clock = ManualClock()
+        calls = []
+
+        def transport(pid, mid, attempt):
+            calls.append((pid, mid, attempt))
+            clock.advance(200)
+            raise E(503)
+
+        config = PoolConfig(total_budget_seconds=1, max_attempts=20,
+                            retry_max_attempts=0)
+        with self.assertRaises(PoolExhausted) as ctx:
+            execute_pool(
+                make_providers({"p1": (["a", "b"], 1)}),
+                request_fn=transport, config=config,
+                health=HealthManager(None, config), task_type="curation",
+                sleep_fn=lambda _: None, clock=clock)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("wall_clock_budget", ctx.exception.report)
+
+    def test_failure_report_summarizes_status_counts(self):
+        failures = [{"provider": "p1", "model": "a", "status": 503},
+                    {"provider": "p1", "model": "a", "status": 503},
+                    {"provider": "p2", "model": "b", "status": 404}]
+        report = failure_report(failures)
+        self.assertIn("Gemini failed after 3 attempts (503x2, 404x1).", report)
+        self.assertIn("No provider succeeded.", report)
 
 
 if __name__ == "__main__":

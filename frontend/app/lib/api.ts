@@ -9,6 +9,7 @@ import type {
   JobSearchParams,
   JobSearchResult,
   ServerConfig,
+  TelegramStatus,
 } from "./types";
 
 export function defaultApiBase(): string {
@@ -287,6 +288,20 @@ export async function resetAppSetting(base: string, key: string): Promise<AppSet
   if (!res.ok) await parseError(res, "Gagal mereset pengaturan");
   const payload = await res.json();
   return payload.settings ?? [];
+}
+
+export async function getTelegramStatus(base: string): Promise<TelegramStatus> {
+  const res = await apiFetch(`${base}/api/v1/settings/notifications/telegram`, { cache: "no-store" });
+  if (!res.ok) await parseError(res, "Gagal memuat status notifikasi Telegram");
+  const payload = await res.json();
+  return payload.telegram ?? {};
+}
+
+export async function testTelegram(base: string): Promise<{ sent: boolean }> {
+  const res = await apiFetch(`${base}/api/v1/settings/notifications/telegram/test`, { method: "POST" });
+  if (!res.ok) await parseError(res, "Gagal mengirim notifikasi tes");
+  const payload = await res.json();
+  return payload.result ?? { sent: true };
 }
 
 export interface GeminiTestResult {

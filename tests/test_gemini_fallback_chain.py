@@ -185,9 +185,8 @@ class NestedModelProviderTests(unittest.TestCase):
         self.assertEqual(providers_of(calls), ["p1", "p1", "p1", "p2"])
 
     def test_budget_starvation_regression(self):
-        """Live bug: 3 failing P1 models x (1+2 retries) = 9 attempts ate the
-        whole default budget, P2-P5 never attempted. Default budget must now
-        leave room for the next provider."""
+        """Live bug: retries on every P1 model used to eat the whole budget
+        before P2 was reached. The first pass now visits all providers."""
         calls = []
         providers = make_providers({"p1": (["m1", "m2", "m3"], 1), "p2": (["m1"], 2)})
         plan = {("p1", "m1"): [503], ("p1", "m2"): [503], ("p1", "m3"): [503],
@@ -195,7 +194,7 @@ class NestedModelProviderTests(unittest.TestCase):
         (resp, meta), _ = run_pool(providers, plan, calls)  # default PoolConfig
         self.assertEqual(resp.text, "WIN:p2/m1")
         self.assertIn("p2", providers_of(calls))
-        self.assertGreater(meta["attempts_total"], 9)
+        self.assertEqual(meta["attempts_total"], 4)
 
 
 class ErrorMatrixTests(unittest.TestCase):

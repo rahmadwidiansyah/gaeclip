@@ -250,6 +250,42 @@ class SettingsApiTests(unittest.TestCase):
             allowed = res.headers.get("access-control-allow-methods", "")
             self.assertIn(method, allowed, f"preflight must allow {method}: {allowed!r}")
 
+    def test_telegram_status_and_test_endpoint(self):
+        client, _ = make_client()
+        res = client.get("/api/v1/settings/notifications/telegram")
+        self.assertEqual(res.status_code, 200)
+        self.assertFalse(res.json()["telegram"]["enabled"])
+        self.assertFalse(res.json()["telegram"]["token_configured"])
+
+        with patch("gaeclip.notifications._send_text") as send:
+            res = client.post(
+                "/api/v1/settings/notifications/telegram/test",
+                json={"bot_token": "123456789:AAabcdefghijklmnop", "chat_id": "12345"},
+            )
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertTrue(res.json()["result"]["sent"])
+        send.assert_called_once()
+        status = client.get("/api/v1/settings/notifications/telegram").json()["telegram"]
+        self.assertIsNotNone(status["last_sent_at"])
+        self.assertNotIn("AAabcdefghijklmnop", str(status))
+
+        bad = client.post(
+            "/api/v1/settings/notifications/telegram/test",
+            json={"chat_id": "not a chat"},
+        )
+        self.assertEqual(bad.status_code, 422)
+
+        saved = client.patch(
+            "/api/v1/settings",
+            json={"settings": {"TELEGRAM_BOT_TOKEN": "123456789:AAabcdefghijklmnop",
+                               "TELEGRAM_CHAT_ID": "12345"}},
+        )
+        self.assertEqual(saved.status_code, 200, saved.text)
+        status = client.get("/api/v1/settings/notifications/telegram").json()["telegram"]
+        self.assertTrue(status["token_configured"])
+        self.assertEqual(status["chat_id"], "12345")
+        self.assertNotIn("AAabcdefghijklmnop", str(status))
+
     def test_health_config_has_system_block(self):
         client, _ = make_client()
         res = client.get("/health/config")

@@ -15,6 +15,13 @@ export interface JobError {
   retryable?: boolean;
 }
 
+export interface JobEvent {
+  created_at: number;
+  stage: string;
+  status: string;
+  detail: string;
+}
+
 export interface JobClip {
   clip_id: string;
   title?: string;
@@ -111,6 +118,7 @@ export interface Job {
   subtitle_max_words_per_line?: number;
   curation?: JobCuration | null;
   error?: JobError | null;
+  events?: JobEvent[];
   clips?: JobClip[];
   clip_tasks?: ClipTask[] | null;
   recreated_from_job_id?: string | null;
@@ -205,6 +213,17 @@ export interface ServerConfig {
     api_host: string;
     api_port: number;
   };
+}
+
+export interface TelegramStatus {
+  enabled: boolean;
+  chat_id: string;
+  notify_finished: boolean;
+  notify_failed: boolean;
+  token_configured: boolean;
+  token_suffix: string;
+  last_sent_at: number | null;
+  last_error: string;
 }
 
 export interface AppSetting {

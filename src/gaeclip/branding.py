@@ -506,6 +506,7 @@ def build_brand_chains(
     total: float,
     avatar_src: str | None = None,
     in_label: str = "[in]",
+    bg_input: str | None = None,
 ) -> str:
     """Splice branding into a linear ``-vf`` graph.
 
@@ -526,15 +527,31 @@ def build_brand_chains(
         width, height = plan.width, plan.height
         bw = max(2, (int(width * 1.25) // 2) * 2)
         bh = max(2, (int(height * 1.25) // 2) * 2)
-        parts.append(f"{in_label}{base},split=2[bmain][braw]")
-        parts.append(
-            f"[braw]trim=start={start:.3f}:end={end:.3f},"
-            f"scale={bw}:{bh},crop={width}:{height},"
-            f"gblur=sigma={plan.blur_sigma},"
-            f"eq=brightness=-{plan.dim:.2f}[bend]"
-        )
         overlay_win = f":enable='{win}'" if win is not None else ""
-        parts.append(f"[bmain][bend]overlay=0:0{overlay_win}[b1]")
+        if bg_input is not None:
+            # Memory-safe path: a short second input of the same source
+            # supplies only the end-card window. Previously `split=2` fed
+            # every 1080x1920 frame into both branches and OOM-killed the
+            # encoder on long clips.
+            parts.append(f"{in_label}{base}[bmain]")
+            parts.append(
+                f"{bg_input}setpts=PTS-STARTPTS,"
+                f"scale={bw}:{bh},crop={width}:{height},"
+                f"gblur=sigma={plan.blur_sigma},"
+                f"eq=brightness=-{plan.dim:.2f},"
+                f"setpts=PTS+{start:.3f}/TB[bend]"
+            )
+            parts.append(f"[bmain][bend]overlay=0:0{overlay_win}[b1]")
+        else:
+            # Legacy callers without a second input keep the old graph.
+            parts.append(f"{in_label}{base},split=2[bmain][braw]")
+            parts.append(
+                f"[braw]trim=start={start:.3f}:end={end:.3f},"
+                f"scale={bw}:{bh},crop={width}:{height},"
+                f"gblur=sigma={plan.blur_sigma},"
+                f"eq=brightness=-{plan.dim:.2f}[bend]"
+            )
+            parts.append(f"[bmain][bend]overlay=0:0{overlay_win}[b1]")
         cur = "[b1]"
     else:
         parts.append(f"{in_label}{base}[b0]")

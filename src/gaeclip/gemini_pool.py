@@ -37,7 +37,7 @@ import re
 import threading
 import time
 import uuid
-from collections import deque
+from collections import Counter, deque
 from dataclasses import asdict, dataclass, field
 
 logger = logging.getLogger(__name__)
@@ -220,6 +220,7 @@ class PoolConfig:
     retry_base_delay_ms: int = 500
     retry_max_delay_ms: int = 5000
     retry_jitter_ratio: float = 0.25
+    total_budget_seconds: float = 300.0
     request_timeout_ms: int = 30000
     circuit_failure_threshold: int = 3
     circuit_cooldown_ms: int = 30000
@@ -257,6 +258,7 @@ def pool_config_from_service(service: object) -> PoolConfig:
         retry_base_delay_ms=_svc_int(service, "GEMINI_RETRY_BASE_DELAY_MS", 500),
         retry_max_delay_ms=_svc_int(service, "GEMINI_RETRY_MAX_DELAY_MS", 5000),
         retry_jitter_ratio=_svc_float(service, "GEMINI_RETRY_JITTER_RATIO", 0.25),
+        total_budget_seconds=_svc_float(service, "GEMINI_TOTAL_BUDGET_SECONDS", 300.0),
         request_timeout_ms=_svc_int(service, "GEMINI_REQUEST_TIMEOUT_MS", 30000),
         circuit_failure_threshold=_svc_int(service, "GEMINI_CIRCUIT_FAILURE_THRESHOLD", 3),
         circuit_cooldown_ms=_svc_int(service, "GEMINI_CIRCUIT_COOLDOWN_MS", 30000),
@@ -803,7 +805,11 @@ class _NextProvider(Exception):
 
 
 def failure_report(failures: list[dict]) -> str:
-    lines = [f"Gemini failed after {len(failures)} attempts."]
+    counts: Counter[str] = Counter(
+        str(entry.get("status") or entry.get("category")) for entry in failures
+    )
+    summary = ", ".join(f"{key}x{value}" for key, value in counts.most_common())
+    lines = [f"Gemini failed after {len(failures)} attempts ({summary})."]
     by_provider: dict[str, list[dict]] = {}
     for entry in failures:
         by_provider.setdefault(str(entry.get("provider", "?")), []).append(entry)
@@ -812,7 +818,7 @@ def failure_report(failures: list[dict]) -> str:
         for entry in entries:
             lines.append(f"  {entry.get('model')} -> {entry.get('status') or entry.get('category')}"
                          + (" (skipped)" if entry.get("skipped") else ""))
-    lines.append("Final fallback: local heuristic")
+    lines.append("No provider succeeded.")
     return "\n".join(lines)
 
 
@@ -871,13 +877,15 @@ def execute_pool(
     health: HealthManager,
     job_id: str | None = None,
     sleep_fn=time.sleep,
+    clock=time.monotonic,
     metrics: PoolMetrics | None = None,
 ) -> tuple[object, dict]:
     """Two-level fallback: models inside a provider, then next provider.
 
     ``request_fn(provider_id, model_id, attempt)`` performs ONE attempt and
     raises on failure (fresh SDK client per call by the caller). Returns
-    (response, meta). Stops at first success (§76) or budget exhaustion.
+    (response, meta). Stops at first success (§76), attempt exhaustion, or
+    the total wall-clock budget.
     """
     if task_type not in TASK_TYPES:
         task_type = "curation"
@@ -891,71 +899,96 @@ def execute_pool(
     failures: list[dict] = []
     history: list[AttemptRecord] = []
     attempted_pairs: set[tuple[str, str]] = set()
+    retryable_pairs: set[tuple[str, str]] = set()
+    skip_pairs: set[tuple[str, str]] = set()
     pair_retries: dict[tuple[str, str], int] = {}
     attempts_total = 0
     last_error: BaseException | None = None
     first_provider = True
+    budget_s = float(config.total_budget_seconds or 0)
+    deadline = clock() + budget_s if budget_s > 0 else None
+    budget_hit = False
 
-    for provider in ordered:
-        if attempts_total >= config.max_attempts:
+    # One attempt per pair in pass 0, then retries in the same provider order.
+    # A slow first provider can no longer spend the whole budget before the
+    # remaining keys get a chance.
+    for pass_index in range(max(0, config.retry_max_attempts) + 1):
+        if budget_hit or attempts_total >= config.max_attempts:
             break
-        if not provider.api_key.strip():
-            failures.append({"provider": provider.id, "model": None,
-                             "category": CAT_AUTH, "skipped": True,
-                             "reason": "missing_api_key"})
-            continue
-        if not health.is_cooled_down(provider.id):
-            logger.info("[GEMINI_PROVIDER_HEALTH] provider=%s state=cooldown skipped", provider.id)
-            continue
-        models = provider.ordered_models()
-        if not models:
-            continue
-        if not health.try_acquire(provider.id):
-            logger.info("[GEMINI_PROVIDER_HEALTH] provider=%s busy, trying next", provider.id)
-            continue
-        if not first_provider:
-            logger.info("[GEMINI_PROVIDER_FALLBACK] to=%s request_id=%s",
-                        provider.id, context.request_id)
-            metrics.incr("gemini_provider_fallback_total")
-        first_provider = False
-        try:
+        if pass_index:
+            logger.info("[GEMINI_RETRY_PASS] request_id=%s pass=%d",
+                        context.request_id, pass_index)
+        for provider in ordered:
+            if budget_hit or attempts_total >= config.max_attempts:
+                break
+            if not provider.api_key.strip():
+                failures.append({"provider": provider.id, "model": None,
+                                 "category": CAT_AUTH, "skipped": True,
+                                 "reason": "missing_api_key"})
+                continue
+            if not health.is_cooled_down(provider.id):
+                logger.info("[GEMINI_PROVIDER_HEALTH] provider=%s state=cooldown skipped", provider.id)
+                continue
+            models = provider.ordered_models()
+            if not models:
+                continue
+            if not health.try_acquire(provider.id):
+                logger.info("[GEMINI_PROVIDER_HEALTH] provider=%s busy, trying next", provider.id)
+                continue
+            if not first_provider:
+                logger.info("[GEMINI_PROVIDER_FALLBACK] to=%s request_id=%s",
+                            provider.id, context.request_id)
+                metrics.incr("gemini_provider_fallback_total")
+            first_provider = False
             try:
-                for model in models:
-                    if attempts_total >= config.max_attempts:
-                        break
-                    pair = (provider.id, model.id)
-                    if pair in attempted_pairs and pair_retries.get(pair, 0) >= config.retry_max_attempts:
-                        continue
-                    pair_snap = health.snapshot(provider.id, model.id)
-                    now = time.time()
-                    if pair_snap.cooldown_until > now:
-                        continue
-                    probing = health.probe_eligible(provider.id, model.id)
-                    if probing:
-                        logger.info("[GEMINI_PROVIDER_HEALTH] provider=%s model=%s probe", provider.id, model.id)
-                    first_in_pair = pair not in attempted_pairs
-                    if not first_in_pair:
-                        logger.info("[GEMINI_MODEL_FALLBACK] provider=%s still=%s request_id=%s",
-                                    provider.id, model.id, context.request_id)
-                    elif attempted_pairs:
-                        # New model after a previous pair failed.
-                        logger.info("[GEMINI_MODEL_FALLBACK] provider=%s to=%s request_id=%s",
-                                    provider.id, model.id, context.request_id)
-                        metrics.incr("gemini_model_fallback_total")
-                    attempted_pairs.add(pair)
-                    retry_index = pair_retries.get(pair, 0)
-                    while True:
-                        if attempts_total >= config.max_attempts:
+                try:
+                    for model in models:
+                        if budget_hit or attempts_total >= config.max_attempts:
                             break
+                        pair = (provider.id, model.id)
+                        if pair in skip_pairs:
+                            continue
+                        if pass_index == 0:
+                            if pair in attempted_pairs:
+                                continue
+                        elif pair not in retryable_pairs:
+                            continue
+                        if deadline is not None and clock() >= deadline:
+                            budget_hit = True
+                            failures.append({"provider": "-", "model": "-",
+                                             "category": "BUDGET",
+                                             "status": "wall_clock_budget",
+                                             "skipped": True})
+                            logger.info("[GEMINI_BUDGET] request_id=%s reason=wall_clock_budget "
+                                        "attempts=%d", context.request_id, attempts_total)
+                            break
+                        pair_snap = health.snapshot(provider.id, model.id)
+                        now = time.time()
+                        if pair_snap.cooldown_until > now:
+                            continue
+                        probing = health.probe_eligible(provider.id, model.id)
+                        if probing:
+                            logger.info("[GEMINI_PROVIDER_HEALTH] provider=%s model=%s probe",
+                                        provider.id, model.id)
+                        first_in_pair = pair not in attempted_pairs
+                        if not first_in_pair:
+                            logger.info("[GEMINI_MODEL_FALLBACK] provider=%s still=%s request_id=%s",
+                                        provider.id, model.id, context.request_id)
+                        elif attempted_pairs:
+                            logger.info("[GEMINI_MODEL_FALLBACK] provider=%s to=%s request_id=%s",
+                                        provider.id, model.id, context.request_id)
+                            metrics.incr("gemini_model_fallback_total")
+                        attempted_pairs.add(pair)
+                        retry_index = pair_retries.get(pair, 0)
                         attempts_total += 1
                         attempt_no = attempts_total
                         logger.info("[GEMINI_ATTEMPT] request_id=%s provider=%s model=%s attempt=%d%s",
                                     context.request_id, provider.id, model.id, attempt_no,
                                     " probe" if probing else "")
-                        started = time.monotonic()
+                        started = clock()
                         try:
                             response = request_fn(provider.id, model.id, retry_index)
-                            latency_ms = int((time.monotonic() - started) * 1000)
+                            latency_ms = int((clock() - started) * 1000)
                             health.record_success(provider.id, model.id, latency_ms)
                             metrics.incr("gemini_success_total")
                             metrics.observe_latency(latency_ms)
@@ -978,7 +1011,7 @@ def execute_pool(
                                 "failure_history": [asdict(h) for h in history if h.status != "ok"],
                             }
                         except Exception as exc:
-                            latency_ms = int((time.monotonic() - started) * 1000)
+                            latency_ms = int((clock() - started) * 1000)
                             last_error = exc
                             category, action, retry_after = classify_action(exc)
                             status = getattr(exc, "code", None)
@@ -1002,10 +1035,12 @@ def execute_pool(
                                 metrics.incr("gemini_timeout_total")
                             health.record_failure(provider.id, model.id, category,
                                                   f"{category} attempt={retry_index}")
+                            retryable_pairs.discard(pair)
                             if category == CAT_MODEL_NOT_FOUND:
                                 logger.info("[GEMINI_MODEL_FALLBACK] provider=%s from=%s "
                                             "reason=model_not_found", provider.id, model.id)
-                                break
+                                skip_pairs.add(pair)
+                                continue
                             if action == PERMANENT:
                                 if category == CAT_CANCELLED:
                                     logger.info("[GEMINI_FINAL_FAILURE] request_id=%s reason=cancelled",
@@ -1014,20 +1049,20 @@ def execute_pool(
                                 if category == CAT_AUTH:
                                     logger.info("[GEMINI_PROVIDER_FALLBACK] from=%s reason=auth",
                                                 provider.id)
+                                    skip_pairs.add(pair)
                                     raise _NextProvider()
-                                # Invalid configuration cannot succeed elsewhere
-                                # with the same request: fail fast, keep budget.
                                 raise PoolExhausted(failures, last_error,
                                                     failure_report(failures))
                             if action == NEXT_PROVIDER:
+                                skip_pairs.add(pair)
                                 raise _NextProvider()
                             if action == NEXT_MODEL:
-                                break
-                            # RETRY_SAME (bounded)
+                                skip_pairs.add(pair)
+                                continue
                             if retry_index >= config.retry_max_attempts:
-                                logger.info("[GEMINI_MODEL_FALLBACK] provider=%s from=%s reason=retries_spent",
-                                            provider.id, model.id)
-                                break
+                                logger.info("[GEMINI_MODEL_FALLBACK] provider=%s from=%s "
+                                            "reason=retries_spent", provider.id, model.id)
+                                continue
                             delay = compute_backoff(
                                 retry_index, config.retry_base_delay_ms,
                                 config.retry_max_delay_ms, config.retry_jitter_ratio,
@@ -1038,18 +1073,17 @@ def execute_pool(
                                         category, int(delay * 1000))
                             metrics.incr("gemini_retries_total")
                             sleep_fn(delay)
-                            retry_index += 1
-                            pair_retries[pair] = retry_index
-                            probing = False
-                            continue
-            except _NextProvider:
-                pass
-        finally:
-            health.release(provider.id)
+                            pair_retries[pair] = retry_index + 1
+                            retryable_pairs.add(pair)
+                except _NextProvider:
+                    pass
+            finally:
+                health.release(provider.id)
 
     report = failure_report(failures)
-    logger.info("[GEMINI_FINAL_FAILURE] request_id=%s attempts=%d\n%s",
-                context.request_id, attempts_total, report)
+    reason = "wall_clock_budget" if budget_hit else "exhausted"
+    logger.info("[GEMINI_FINAL_FAILURE] request_id=%s attempts=%d reason=%s\n%s",
+                context.request_id, attempts_total, reason, report)
     raise PoolExhausted(failures, last_error, report)
 
 
@@ -1187,6 +1221,7 @@ def generate_via_pool(
     temperature: float = 0.2,
     max_output_tokens: int | None = None,
     sleep_fn=time.sleep,
+    clock=time.monotonic,
     transport=None,
     metrics: PoolMetrics | None = None,
 ) -> tuple[object, dict]:
@@ -1203,4 +1238,4 @@ def generate_via_pool(
     return execute_pool(
         providers, task_type=task_type, request_fn=request_fn,
         config=config, health=health, job_id=job_id,
-        sleep_fn=sleep_fn, metrics=metrics)
+        sleep_fn=sleep_fn, clock=clock, metrics=metrics)

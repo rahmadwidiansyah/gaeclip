@@ -6,6 +6,7 @@ import time
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from . import job_events as events_store
 from .errors import ConflictError, ValidationError
 
 TERMINAL_STATES = {"completed", "partial", "failed", "cancelled", "expired"}
@@ -140,6 +141,7 @@ class JobRepository:
                 return self.create(record, idempotency_key, fingerprint)
             return record, False
         self.client.set(self._key(record.job_id), json.dumps({**record.to_dict(), "fingerprint": record.fingerprint}))
+        events_store.append_event(self.client, record.job_id, "accepted", "accepted", "Job dibuat, menunggu antrean")
         return record, False
 
     def get(self, job_id: str) -> JobRecord | None:
@@ -182,7 +184,11 @@ class JobRepository:
         if record.status in TERMINAL_STATES:
             return record
         record.status, record.stage, record.progress = status, stage, max(0, min(100, progress))
-        return self.save(record)
+        saved = self.save(record)
+        events_store.append_event(
+            self.client, job_id, stage, status, f"Progres {saved.progress}% · {stage}"
+        )
+        return saved
 
     def update_progress(
         self,
@@ -205,7 +211,11 @@ class JobRepository:
             record.current_clip = current_clip
         if total_clips is not None:
             record.total_clips = total_clips
-        return self.save(record)
+        saved = self.save(record)
+        events_store.append_event(
+            self.client, job_id, stage, saved.status, stage_detail or stage
+        )
+        return saved
 
     def delete(self, job_id: str) -> None:
         self.client.delete(self._key(job_id))

@@ -147,6 +147,11 @@ class ProviderTestModel(BaseModel):
     model: str
 
 
+class TelegramTestRequest(BaseModel):
+    bot_token: str | None = Field(default=None, max_length=256)
+    chat_id: str | None = Field(default=None, max_length=64)
+
+
 class YoutubeCookiesBody(BaseModel):
     cookies_txt: str
 
@@ -496,6 +501,38 @@ def create_app():
         except Exception:
             ttl = None
         return get_registry(client, api_key, timeout, force_refresh=force_refresh, ttl=ttl)
+
+    # -- Telegram notifications -------------------------------------------
+    @app.get("/api/v1/settings/notifications/telegram")
+    def get_telegram_notifications():
+        """Status notifikasi tanpa pernah mengembalikan token asli."""
+        from .notifications import get_public_status
+
+        return {"telegram": get_public_status(client)}
+
+    @app.post("/api/v1/settings/notifications/telegram/test")
+    def test_telegram_notifications(payload: TelegramTestRequest | None = None):
+        """Kirim pesan tes. Token/chat ID pada body hanya dipakai sekali."""
+        from .notifications import send_test
+
+        try:
+            result = send_test(
+                client,
+                bot_token=(payload.bot_token if payload else None),
+                chat_id=(payload.chat_id if payload else None),
+            )
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": exc.code, "message": str(exc)},
+            ) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail={"code": getattr(exc, "code", "TELEGRAM_DELIVERY_FAILED"),
+                        "message": str(exc)},
+            ) from exc
+        return {"ok": True, "result": result}
 
     @app.get("/api/v1/settings/ai/models")
     def list_ai_models():
@@ -1444,7 +1481,11 @@ def create_app():
         record = repository.get(job_id)
         if record is None:
             raise HTTPException(status_code=404, detail="Job not found")
-        return public_job(record)
+        payload = public_job(record)
+        from .job_events import list_events
+
+        payload["events"] = list_events(client, job_id)
+        return payload
 
     @app.get("/api/v1/jobs/{job_id}/results")
     def results(job_id: str):
@@ -1475,6 +1516,9 @@ def create_app():
         except Exception:
             pass
         repository.transition(job_id, "cancelled", "cancelled", record.progress)
+        from .job_events import append_event
+
+        append_event(client, job_id, "cancelled", "cancelled", "Dibatalkan pengguna")
         from .audit import write_event
         write_event(
             storage_root=settings.storage_root,
@@ -1734,6 +1778,9 @@ def create_app():
             # muncul sebagai opaque "Failed to fetch".
             logger.warning("delete_job_missing_dir: job_id=%s", job_id)
         repository.delete(job_id)
+        from .job_events import clear_events
+
+        clear_events(client, job_id)
         write_event(
             storage_root=settings.storage_root,
             action="job.deleted",

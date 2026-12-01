@@ -110,7 +110,7 @@ function BrandingPreview({ form, apiBase, compact = false }: { form: BrandingFor
           justifyContent: spec.justify,
           ...(compact ? { maxWidth: 76 } : null),
           ...(spec.hasBlurBg
-            ? { background: "linear-gradient(160deg, rgba(30,27,75,0.92), rgba(15,12,40,0.94))" }
+            ? { background: "var(--sub-preview-bg, linear-gradient(160deg, rgba(30,27,75,0.92), rgba(15,12,40,0.94)))" }
             : null),
         }}
       >

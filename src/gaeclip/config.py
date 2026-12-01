@@ -47,6 +47,7 @@ class Settings:
     ai_primary_model: str
     ai_fallback_models: list
     ai_free_tier_only: bool
+    ai_fallback_on_failure: bool
     whisper_model: str
     render_profile: str
     public_mode: bool
@@ -95,6 +96,7 @@ class Settings:
             ai_primary_model=str(service.get("AI_PRIMARY_MODEL")),
             ai_fallback_models=parse_fallbacks(service.get("AI_FALLBACK_MODELS")),
             ai_free_tier_only=bool(service.get("AI_FREE_TIER_ONLY")),
+            ai_fallback_on_failure=bool(service.get("AI_FALLBACK_ON_FAILURE")),
             whisper_model=str(service.get("WHISPER_MODEL")),
             transcript_source=str(service.get("TRANSCRIPT_SOURCE")),
             render_profile=str(service.get("RENDER_PROFILE")),

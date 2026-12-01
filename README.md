@@ -22,6 +22,9 @@ runner on desktop). See [docs/desktop-architecture.md](docs/desktop-architecture
 - Subtitle burn-in (ASS styling, configurable style/position)
 - Multi-provider Gemini keys, model discovery, connection testing, per-provider health
 - YouTube login cookies support (for bot-check / 429 regions)
+- Telegram notifications for completed/failed jobs (settings + test send)
+- Live "Log Progres" on the job detail page (stage/status/detail timeline)
+- Strict AI mode: fail the job when AI is unavailable instead of falling back
 - Job API: idempotency keys, cancellation, recreate, progress polling, artifact download
 - Docker deployment (GHCR images) and Windows desktop application
 
@@ -99,6 +102,18 @@ per-model fallback chains, enable/disable, health tracking, connection testing,
 and live model discovery. If all providers fail, the curation fallback chain
 keeps jobs completing (heatmap → heuristic → deterministic).
 
+## Kurasi AI & Fallback
+
+Settings → AI & Gemini → **Fallback Jika AI Gagal** (aktif secara default)
+mengontrol apakah job boleh memakai heatmap/heuristic bila Gemini gagal.
+Jika dimatikan, job langsung berstatus `failed` dengan kode
+`AI_CURATION_FAILED` — termasuk saat API key/provider tidak tersedia.
+
+Halaman detail job menampilkan **Log Progres** berisi timeframe stage, status,
+dan detail (termasuk alasan AI ditolak atau fallback dipilih). Log diperbarui
+lewat polling yang sama dengan status job, jadi bisa dipakai untuk melihat
+kenapa kurasi berakhir di heuristic.
+
 ## YouTube Cookies
 
 If YouTube answers 429 or *"Sign in to confirm you're not a bot"*:
@@ -108,6 +123,25 @@ If YouTube answers 429 or *"Sign in to confirm you're not a bot"*:
    `YTDLP_COOKIES_FILE=/app/storage/cookies.txt` (Docker, file mounted there).
 
 Cookies never leave your machine except toward YouTube itself.
+
+## Notifikasi Telegram
+
+Buka **Settings → Notifikasi** untuk mengisi Bot Token (dari @BotFather), Chat ID,
+mengaktifkan notifikasi, lalu klik **Tes kirim**. Token disimpan terenkripsi di
+settings store dan tidak pernah dikembalikan ke browser; hanya 4 karakter
+terakhir yang ditampilkan.
+
+Notifikasi dikirim saat:
+
+- **Job selesai** (`completed`/`partial`) — judul video, channel, ringkasan
+  jumlah klip (termasuk yang gagal), metode/model kurasi, dan daftar klip
+  beserta durasi serta skor. Job `partial` ditandai sebagai "sebagian gagal".
+- **Job gagal** — tahap terakhir, Job ID, dan potongan pesan error.
+
+Pengiriman berjalan di background: kegagalan Telegram tidak menggagalkan job.
+Status pengiriman terakhir (`last_sent_at` / `last_error`) ditampilkan di card
+yang sama. Kiriman tes memakai konfigurasi tersimpan; simpan perubahan lebih
+dulu sebelum menekan **Tes kirim**.
 
 ## Storage
 

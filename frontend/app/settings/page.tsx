@@ -7,6 +7,7 @@ import AiModelsSection from "./ai-models";
 import AiProvidersSection from "./ai-providers";
 import { SecretField } from "./secret-field";
 import SocialAccountsSection from "./social-accounts";
+import { TelegramStatusCard } from "./telegram-notifications";
 import {
   apiToken,
   checkHealth,
@@ -162,7 +163,7 @@ function GenericFields({
   onResetKey,
 }: {
   fields: AppSetting[];
-  effectiveValue: (e: AppSetting) => number | string;
+  effectiveValue: (e: AppSetting) => number | string | boolean;
   renderField: (e: AppSetting) => React.ReactNode;
   fieldErrors: Record<string, string>;
   onResetKey: (key: string) => void;
@@ -303,7 +304,7 @@ function GeminiSection({
   setTab: (t: GeminiTabId) => void;
   advancedFields: AppSetting[];
   genericFieldProps: {
-    effectiveValue: (e: AppSetting) => number | string;
+    effectiveValue: (e: AppSetting) => number | string | boolean;
     renderField: (e: AppSetting) => React.ReactNode;
     fieldErrors: Record<string, string>;
     onResetKey: (key: string) => void;
@@ -558,7 +559,7 @@ export default function SettingsPage() {
   const [tokenInput, setTokenInput] = useState("");
   const [testing, setTesting] = useState(false);
 
-  const [draft, setDraft] = useState<Record<string, number | string>>({});
+  const [draft, setDraft] = useState<Record<string, number | string | boolean>>({});
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [secretMode, setSecretMode] = useState<"keep" | "replace" | "remove">("keep");
   const [secretDraft, setSecretDraft] = useState("");
@@ -568,6 +569,7 @@ export default function SettingsPage() {
   const [resetting, setResetting] = useState(false);
   const [testMsg, setTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [apiKeyVersion, setApiKeyVersion] = useState(0);
+  const [telegramVersion, setTelegramVersion] = useState(0);
   const [category, setCategory] = useState<SettingsCategoryId>("general");
   const [geminiTab, setGeminiTab] = useState<GeminiTabId>("overview");
   const [socialDevOpen, setSocialDevOpen] = useState(false);
@@ -639,12 +641,13 @@ export default function SettingsPage() {
     [entries]
   );
 
-  const effectiveValue = (e: AppSetting): number | string => {
+  const effectiveValue = (e: AppSetting): number | string | boolean => {
     if (e.key in draft) return draft[e.key];
-    return (e.value ?? e.default ?? "") as number | string;
+    return (e.value ?? e.default ?? "") as number | string | boolean;
   };
 
-  const validateField = (e: AppSetting, v: number | string): string | null => {
+  const validateField = (e: AppSetting, v: number | string | boolean): string | null => {
+    if (e.type === "boolean") return null;
     if (e.type === "enum" || e.type === "string") {
       if (e.type === "string" && String(v).trim() === "") return "Tidak boleh kosong";
       if (e.type === "enum" && !e.options.includes(String(v))) return "Nilai tidak dikenal";
@@ -673,7 +676,7 @@ export default function SettingsPage() {
   const dirty = dirtyKeys.length > 0 || secretMode !== "keep";
   const hasErrors = Object.values(fieldErrors).some(Boolean);
 
-  const setDraftValue = (e: AppSetting, v: number | string) => {
+  const setDraftValue = (e: AppSetting, v: number | string | boolean) => {
     setDraft((d) => ({ ...d, [e.key]: v }));
     setFieldErrors((errs) => ({ ...errs, [e.key]: validateField(e, v) ?? "" }));
   };
@@ -704,11 +707,17 @@ export default function SettingsPage() {
       const bulk: Record<string, string | number | boolean> = {};
       for (const key of dirtyKeys) {
         const e = byKey[key];
-        bulk[key] = e.type === "string" || e.type === "enum" ? String(draft[key]) : Number(draft[key]);
+        const value = draft[key];
+        bulk[key] = e.type === "boolean" ? Boolean(value)
+          : e.type === "string" || e.type === "enum" ? String(value)
+          : Number(value);
       }
       if (secretMode === "replace") bulk["GEMINI_API_KEY"] = secretDraft.trim();
       if (Object.keys(bulk).length > 0) {
         await patchAppSettings(apiBase, bulk);
+      }
+      if (dirtyKeys.some((key) => key.startsWith("TELEGRAM_"))) {
+        setTelegramVersion((v) => v + 1);
       }
       if (secretMode === "remove") {
         await resetAppSetting(apiBase, "GEMINI_API_KEY");
@@ -825,6 +834,20 @@ export default function SettingsPage() {
 
   const renderField = (e: AppSetting) => {
     const val = effectiveValue(e);
+    if (e.type === "boolean") {
+      const on = val === true || val === "True" || val === "true" || Number(val) === 1;
+      return (
+        <label className="check-row">
+          <input
+            type="checkbox"
+            checked={on}
+            onChange={(ev) => setDraftValue(e, ev.target.checked)}
+            aria-label={e.label}
+          />
+          <span>{on ? "Aktif" : "Nonaktif"}</span>
+        </label>
+      );
+    }
     if (e.type === "enum") {
       return (
         <select value={String(val)} onChange={(ev) => setDraftValue(e, ev.target.value)} aria-label={e.label}>
@@ -1008,6 +1031,30 @@ export default function SettingsPage() {
                   advancedFields={geminiAdvancedFields}
                   genericFieldProps={genericFieldProps}
                 />
+
+                {byKey["AI_FALLBACK_ON_FAILURE"] && (
+                  <section className="card" aria-label="Kurasi AI">
+                    <div className="card-head">
+                      <h2>Kurasi AI</h2>
+                      <p>
+                        Kontrol perilaku bila Gemini gagal atau tidak tersedia. Berlaku untuk job baru.
+                      </p>
+                    </div>
+                    <GenericFields
+                      fields={[byKey["AI_FALLBACK_ON_FAILURE"]]}
+                      effectiveValue={effectiveValue}
+                      renderField={renderField}
+                      fieldErrors={fieldErrors}
+                      onResetKey={setResetKey}
+                    />
+                    <p className="muted">
+                      <small>
+                        Nonaktif = job langsung <code className="mono-sm">failed</code> (
+                        <code className="mono-sm">AI_CURATION_FAILED</code>) tanpa fallback heatmap, heuristic, atau deterministik.
+                      </small>
+                    </p>
+                  </section>
+                )}
 
                 <section className="card" aria-label="Auto Framing Intelligence">
                   <div className="card-head">
@@ -1306,6 +1353,52 @@ export default function SettingsPage() {
                     </p>
                   </details>
                 </Collapsible>
+              </>
+            )}
+
+            {category === "notifications" && (
+              <>
+                <section className="card" aria-label="Notifikasi Telegram">
+                  <div className="card-head">
+                    <h2>Notifikasi Telegram</h2>
+                    <p>
+                      Kirim notifikasi saat job selesai (atau sebagian klip gagal) dan saat job gagal.
+                      Pengiriman berjalan di background; kegagalan Telegram tidak menggagalkan job.
+                    </p>
+                  </div>
+                  <GenericFields
+                    fields={[
+                      "TELEGRAM_CHAT_ID",
+                      "TELEGRAM_ENABLED",
+                      "TELEGRAM_NOTIFY_FINISHED",
+                      "TELEGRAM_NOTIFY_FAILED",
+                    ]
+                      .map((key) => byKey[key])
+                      .filter((entry): entry is AppSetting => Boolean(entry))}
+                    effectiveValue={effectiveValue}
+                    renderField={renderField}
+                    fieldErrors={fieldErrors}
+                    onResetKey={setResetKey}
+                  />
+                  {byKey["TELEGRAM_BOT_TOKEN"] && (
+                    <SecretField
+                      apiBase={apiBase}
+                      entry={byKey["TELEGRAM_BOT_TOKEN"]}
+                      push={push}
+                      onChanged={(fresh) => {
+                        setEntries(fresh);
+                        setTelegramVersion((v) => v + 1);
+                      }}
+                    />
+                  )}
+                  <p className="muted">
+                    <small>
+                      Simpan perubahan (termasuk Chat ID dan status aktif) sebelum menekan Tes kirim. Token tidak
+                      pernah dikirim kembali ke browser.
+                    </small>
+                  </p>
+                </section>
+                <TelegramStatusCard apiBase={apiBase} push={push} refreshKey={telegramVersion} />
               </>
             )}
 

@@ -230,6 +230,7 @@ def generate_from_url(
     subtitle_max_words_per_line: int | None = None,
     branding: dict | None = None,
     ai_chain: list[str] | None = None,
+    strict_ai: bool = False,
     redis_client=None,
     adopt_transcript_job_id: str | None = None,
     force_retranscribe: bool = False,
@@ -549,6 +550,15 @@ def generate_from_url(
     if not (bool(settings.gemini_api_key) or pool_usable):
         skipped_reason = "AI tidak dicoba (GEMINI_API_KEY kosong dan tidak ada provider pool)"
         skip_kind = "gemini_api_key_missing"
+    def _curation_event(stage: str, status: str, detail: str) -> None:
+        if not progress:
+            return
+        message = f"{status}: {detail}"
+        try:
+            progress("curating", 51, message[:160])
+        except TypeError:
+            progress("curating", 51)
+
     # NOTE: long transcripts no longer skip AI entirely (curation-v2):
     # GeminiCurator chunks them into overlapping windows instead.
     curation = curate_with_fallback(
@@ -564,6 +574,7 @@ def generate_from_url(
                 fallbacks=(ai_chain[1:] if ai_chain else None),
                 pool_ctx=pool_ctx,
                 input_char_limit=settings.max_llm_input_chars,
+                max_output_tokens=settings.max_llm_output_tokens,
             )
             if use_ai
             else None
@@ -574,6 +585,8 @@ def generate_from_url(
         heatmap=metadata.get("heatmap"),
         skipped_reason=skipped_reason,
         skip_kind=skip_kind,
+        strict_ai=strict_ai,
+        on_event=_curation_event,
     )
     clips: list[GeneratedClip] = []
     output_dir = job_root / "clips"

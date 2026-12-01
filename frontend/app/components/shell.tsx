@@ -61,7 +61,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
         <div className="nav-foot">
           <button
             type="button"
-            className="btn btn-icon btn-ghost"
+            className="iconbtn iconbtn-ghost iconbtn-md"
             onClick={cycleTheme}
             title={`Tema: ${theme} (klik untuk ganti)`}
             aria-label="Ganti tema"
@@ -70,7 +70,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
           </button>
           <button
             type="button"
-            className="btn btn-icon btn-ghost"
+            className="iconbtn iconbtn-ghost iconbtn-md"
             onClick={() => setCollapsed((c) => !c)}
             title={collapsed ? "Bentangkan sidebar" : "Ciutkan sidebar"}
             aria-label={collapsed ? "Bentangkan sidebar" : "Ciutkan sidebar"}

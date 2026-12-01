@@ -29,5 +29,9 @@ class ExternalCommandError(GaeclipError):
     code = "EXTERNAL_COMMAND_FAILED"
 
 
+class AiCurationError(GaeclipError):
+    code = "AI_CURATION_FAILED"
+
+
 class CancelledError(GaeclipError):
     code = "JOB_CANCELLED"

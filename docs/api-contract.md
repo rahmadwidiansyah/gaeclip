@@ -49,7 +49,10 @@ Returns job status and progress.
 ```
 
 For completed jobs, `clips` contains public metadata and a `download_url`.
-Internal filesystem paths are never returned to clients.
+Internal filesystem paths are never returned to clients. The detail response
+also includes `events`: a chronological array of
+`{created_at, stage, status, detail}` (max 200) used by the UI's "Log Progres".
+The jobs list endpoint does not include events.
 
 ## `GET /api/v1/jobs/{job_id}/results`
 
@@ -91,6 +94,13 @@ state, endpoint returns `409 Conflict`. The canonical lifecycle is
 - `GET /api/v1/jobs/{job_id}/clips/{clip_id}` — stream one validated artifact.
 - `GET /health/live` — process liveness.
 - `GET /health/ready` — Redis, storage, and required binary readiness.
+- `GET /api/v1/settings/notifications/telegram` — notification status
+  (`enabled`, `chat_id`, `notify_finished`/`notify_failed`, `token_configured`,
+  `token_suffix`, `last_sent_at`, `last_error`). The Bot Token is never returned.
+- `POST /api/v1/settings/notifications/telegram/test` — send a test message.
+  An optional JSON body (`bot_token`, `chat_id`) overrides saved values for
+  this one request only. Returns `422` for invalid/missing credentials and
+  `502` when Telegram delivery fails.
 
 `Idempotency-Key` is accepted on `POST /jobs`. A repeated key with the same
 normalized request returns the existing job; the same key with a different

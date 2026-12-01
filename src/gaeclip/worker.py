@@ -5,7 +5,7 @@ import time
 import logging
 
 from .config import Settings
-from .jobs import JobRepository
+from .jobs import TERMINAL_STATES, JobRepository
 from .pipeline import generate_from_url
 
 logger = logging.getLogger(__name__)
@@ -78,7 +78,12 @@ def process_job(job_id: str) -> None:
 
     repository = JobRepository(_redis())
     record = repository.get(job_id)
-    if record is None or record.status == "cancelled":
+    if record is None or record.status in TERMINAL_STATES:
+        if record is not None and record.status in TERMINAL_STATES:
+            logger.info(
+                "Job %s already terminal (%s); skipping duplicate task",
+                job_id, record.status,
+            )
         return
     repository.update_progress(job_id, "processing", 10, "Worker mulai bekerja", 0, record.total_clips or record.max_clips)
     try:
@@ -165,6 +170,7 @@ def process_job(job_id: str) -> None:
                 "channel_url": (record.video or {}).get("channel_url"),
             },
             ai_chain=_resolve_ai_chain(repository.client, job_settings, job_id),
+            strict_ai=not bool(getattr(job_settings, "ai_fallback_on_failure", True)),
             redis_client=repository.client,
             adopt_transcript_job_id=_adopt_parent,
             force_retranscribe=_force,
@@ -254,6 +260,12 @@ def process_job(job_id: str) -> None:
                     job_id, result.transcript_cache_id, result.transcript_engine,
                 )
             repository.save(record)
+            try:
+                from .notifications import notify_finished
+
+                notify_finished(repository.client, record.to_dict())
+            except Exception:
+                logger.warning("Job %s: notifikasi Telegram gagal", job_id, exc_info=True)
     except Exception as exc:
         from .errors import CancelledError as _Cancelled
         if isinstance(exc, _Cancelled):
@@ -261,10 +273,25 @@ def process_job(job_id: str) -> None:
             return
         logger.exception("Job %s failed: %s", job_id, exc)
         record = repository.get(job_id)
-        if record and record.status != "cancelled":
+        if record and record.status not in TERMINAL_STATES:
+            stage = record.stage
             record.error = {"code": getattr(exc, "code", "JOB_FAILED"), "message": str(exc), "retryable": False}
             repository.save(record)
             repository.transition(job_id, "failed", "failed", record.progress)
+            try:
+                from .job_events import append_event
+
+                append_event(repository.client, job_id, "failed", "failed", str(exc)[:400])
+            except Exception:
+                logger.warning("Job %s: gagal mencatat event kegagalan", job_id, exc_info=True)
+            try:
+                from .notifications import notify_failed
+
+                snapshot = record.to_dict()
+                snapshot["stage"] = stage
+                notify_failed(repository.client, snapshot, str(exc))
+            except Exception:
+                logger.warning("Job %s: notifikasi Telegram gagal", job_id, exc_info=True)
 
 
 def refresh_video_metadata(job_id: str) -> dict:

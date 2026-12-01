@@ -33,15 +33,43 @@ does not contain secrets.
 | `AUDIT_MAX_BYTES` | integer (bytes) | `52428800` (50 MiB) | api | no |
 | `SIGNED_URL_SECRET` | string (secret, env-only) | `` | api | no |
 | `GEMINI_MODEL` | string | `gemini-3.8-flash` | worker | no |
-| `GEMINI_TIMEOUT_SECONDS` | integer | `30` | worker | no |
+| `GEMINI_TIMEOUT_SECONDS` | integer (seconds) | `300` | worker | no |
+| `GEMINI_MAX_ATTEMPTS` | integer | `18` | worker | no |
+| `GEMINI_RETRY_MAX_ATTEMPTS` | integer | `1` | worker | no |
+| `GEMINI_TOTAL_BUDGET_SECONDS` | integer (seconds) | `300` | worker | no |
 | `AI_MODEL_MODE` | enum (`automatic`/`manual`) | `automatic` | worker | no |
 | `AI_PRIMARY_MODEL` | string (model id, empty = legacy `GEMINI_MODEL`) | `` | worker | no |
 | `AI_FALLBACK_MODELS` | string (JSON list of model ids) | `[]` | worker | no |
 | `AI_FREE_TIER_ONLY` | boolean | `true` | worker | no |
+| `AI_FALLBACK_ON_FAILURE` | boolean | `true` | worker | no |
 | `MODEL_DISCOVERY_CACHE_TTL` | integer (seconds, env-only) | `21600` | api | no |
 | `RENDER_PROFILE` | enum (`fast`/`balanced`/`quality`) | `quality` | worker | no |
 | `WHISPER_MODEL` | string | `small` | worker | no |
 | `TRANSCRIPT_SOURCE` | enum (`youtube_first`/`whisper_only`/`youtube_only`) | `youtube_first` | worker | no |
+| `TELEGRAM_ENABLED` | boolean | `false` | api/worker | no |
+| `TELEGRAM_BOT_TOKEN` | string (secret, stored encrypted) | `` | api/worker | yes |
+| `TELEGRAM_CHAT_ID` | string (number, negative number, or `@username`) | `` | api/worker | no |
+| `TELEGRAM_NOTIFY_FINISHED` | boolean | `true` | worker | no |
+| `TELEGRAM_NOTIFY_FAILED` | boolean | `true` | worker | no |
+
+Gemini curation first attempts every provider/model pair once, then retries
+the transient failures in a second pass. `GEMINI_MAX_ATTEMPTS` caps the total
+attempts and `GEMINI_TOTAL_BUDGET_SECONDS` caps the wall-clock time spent on
+one curation request. A stored `GEMINI_TIMEOUT_SECONDS` of exactly `30` is
+retuned to `90` on migration; other values are left alone.
+
+Telegram settings are application settings (Redis/SQLite-backed, managed from
+Settings → Notifikasi). The `.env` entries are first-boot seeds only. Enabling
+notifications requires both a valid Bot Token and Chat ID; sending happens on a
+background thread so Telegram outages never fail a job. `GET
+/api/v1/settings/notifications/telegram` exposes status only (no token), and
+`POST /api/v1/settings/notifications/telegram/test` sends a test message using
+the saved configuration.
+
+`AI_FALLBACK_ON_FAILURE=false` makes curation strict: any AI rejection or
+skip (including a missing API key/provider) raises `AI_CURATION_FAILED` and
+the job fails instead of using heatmap, transcript heuristic, or deterministic
+windows. Default `true` preserves the existing fallback chain.
 
 Optional visual dependencies are installed with the `vision` extra. They are
 deliberately not part of the base lock because PyTorch wheels differ by CPU,

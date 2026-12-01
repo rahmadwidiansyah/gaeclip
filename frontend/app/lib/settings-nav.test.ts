@@ -40,6 +40,18 @@ describe("settings search", () => {
       assert.ok(hits.some((h) => h.category === "social"), `no social hit for ${q}`);
     }
   });
+
+  it("finds Telegram notifications", () => {
+    for (const q of ["telegram", "notifikasi", "chat id"]) {
+      const hits = searchSettings(q, fields, tabFor, catFor);
+      assert.ok(hits.some((h) => h.category === "notifications"), `no notification hit for ${q}`);
+    }
+  });
+
+  it("finds the strict AI fallback setting", () => {
+    const hits = searchSettings("fallback ai", fields, tabFor, catFor);
+    assert.ok(hits.some((h) => h.title === "Kurasi AI / Fallback" && h.category === "ai"));
+  });
 });
 
 describe("fallback order", () => {
@@ -67,8 +79,11 @@ describe("fallback order", () => {
 describe("splitGeminiAdvanced", () => {
   it("separates knob keys", () => {
     const mk = (key: string): AppSetting => ({ key, label: key, description: "", category: "AI & Models" }) as AppSetting;
-    const { advanced, rest } = splitGeminiAdvanced([mk("GEMINI_MAX_ATTEMPTS"), mk("GEMINI_MODEL")]);
-    assert.deepEqual(advanced.map((f) => f.key), ["GEMINI_MAX_ATTEMPTS"]);
+    const { advanced, rest } = splitGeminiAdvanced([
+      mk("GEMINI_MAX_ATTEMPTS"), mk("GEMINI_TOTAL_BUDGET_SECONDS"), mk("GEMINI_MODEL"),
+    ]);
+    assert.deepEqual(advanced.map((f) => f.key),
+      ["GEMINI_MAX_ATTEMPTS", "GEMINI_TOTAL_BUDGET_SECONDS"]);
     assert.deepEqual(rest.map((f) => f.key), ["GEMINI_MODEL"]);
   });
 });

@@ -25,6 +25,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -39,10 +40,17 @@ EMPTY_OK_KEYS = frozenset({"AI_PRIMARY_MODEL", "AI_FALLBACK_MODELS",
                             "SOCIAL_TIKTOK_CLIENT_KEY", "SOCIAL_TIKTOK_CLIENT_SECRET",
                             "SOCIAL_META_APP_ID", "SOCIAL_META_APP_SECRET",
                             "SOCIAL_INSTAGRAM_APP_ID", "SOCIAL_INSTAGRAM_APP_SECRET",
-                            "SOCIAL_PUBLIC_MEDIA_BASE_URL"})
+                            "SOCIAL_PUBLIC_MEDIA_BASE_URL", "TELEGRAM_CHAT_ID"})
 
 SETTINGS_HASH = "gaeclip:settings"
 SETTINGS_META_HASH = "gaeclip:settings:meta"
+
+TELEGRAM_KEYS = frozenset({
+    "TELEGRAM_ENABLED", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
+    "TELEGRAM_NOTIFY_FINISHED", "TELEGRAM_NOTIFY_FAILED",
+})
+TELEGRAM_CHAT_ID_PATTERN = re.compile(r"^(?:-?\d+|@[A-Za-z0-9_]{4,})$")
+TELEGRAM_TOKEN_PATTERN = re.compile(r"^\d+:[A-Za-z0-9_-]{10,}$")
 
 _SECRET_PREFIX = "enc:v1:"
 
@@ -89,15 +97,21 @@ SETTINGS: tuple[SettingDef, ...] = (
     SettingDef("AI_FREE_TIER_ONLY", "boolean", "AI & Models", "Hanya Free Tier",
                "AI_FREE_TIER_ONLY", "Hanya model free-tier yang bisa dipilih/dijalankan.",
                "True", None, None, None, None, False, "Berlaku untuk job baru."),
+    SettingDef("AI_FALLBACK_ON_FAILURE", "boolean", "AI & Models", "Fallback Jika AI Gagal",
+               "AI_FALLBACK_ON_FAILURE", "Jika dimatikan, job langsung gagal saat AI gagal atau tidak tersedia (tanpa heatmap/heuristic).",
+               "True", None, None, None, None, False, "Berlaku untuk job baru."),
     SettingDef("GEMINI_TIMEOUT_SECONDS", "duration", "AI & Models", "Batas Waktu Gemini",
                "GEMINI_TIMEOUT_SECONDS", "Waktu tunggu maksimum satu panggilan kurasi Gemini.",
                "300", "seconds", None, 1, 3600, False, "Berlaku untuk job baru."),
     SettingDef("GEMINI_MAX_ATTEMPTS", "integer", "AI & Models", "Upaya Maksimum Gemini",
                "GEMINI_MAX_ATTEMPTS", "Batas keras satu permintaan di semua provider dan model.",
-               "25", None, None, 1, 50, False, "Berlaku untuk job baru."),
+               "18", None, None, 1, 50, False, "Berlaku untuk job baru."),
+    SettingDef("GEMINI_TOTAL_BUDGET_SECONDS", "duration", "AI & Models", "Total Waktu Gemini",
+               "GEMINI_TOTAL_BUDGET_SECONDS", "Batas waktu seluruh percobaan kurasi di semua provider.",
+               "300", "seconds", None, 60, 1800, False, "Berlaku untuk job baru."),
     SettingDef("GEMINI_RETRY_MAX_ATTEMPTS", "integer", "AI & Models", "Percobaan Ulang Gemini Per Endpoint",
                "GEMINI_RETRY_MAX_ATTEMPTS", "Percobaan ulang pada provider+model yang sama sebelum pindah.",
-               "2", None, None, 0, 5, False, "Berlaku untuk job baru."),
+               "1", None, None, 0, 5, False, "Berlaku untuk job baru."),
     SettingDef("GEMINI_RETRY_BASE_DELAY_MS", "integer", "AI & Models", "Jeda Dasar Percobaan Ulang Gemini",
                "GEMINI_RETRY_BASE_DELAY_MS", "Dasar backoff eksponensial antar percobaan ulang.",
                "500", None, None, 50, 10000, False, "Berlaku untuk job baru."),
@@ -202,6 +216,22 @@ SETTINGS: tuple[SettingDef, ...] = (
                "LOG_LEVEL", "Tingkat detail log aplikasi.",
                "INFO", None, ("DEBUG", "INFO", "WARNING", "ERROR"),
                None, None, False, "Berlaku untuk job baru; log API mengikuti setelah restart."),
+    # -- Notifications --------------------------------------------------------
+    SettingDef("TELEGRAM_ENABLED", "boolean", "Notifikasi", "Aktifkan Notifikasi Telegram",
+               "TELEGRAM_ENABLED", "Kirim notifikasi ke Telegram saat job selesai atau gagal.",
+               "False", None, None, None, None, False, "Berlaku untuk job setelahnya."),
+    SettingDef("TELEGRAM_BOT_TOKEN", "secret", "Notifikasi", "Telegram Bot Token",
+               "TELEGRAM_BOT_TOKEN", "Token bot dari @BotFather. Disimpan terenkripsi, tidak pernah ditampilkan kembali.",
+               "", None, None, None, None, False, "Berlaku untuk pengiriman berikutnya."),
+    SettingDef("TELEGRAM_CHAT_ID", "string", "Notifikasi", "Telegram Chat ID",
+               "TELEGRAM_CHAT_ID", "Chat/group tujuan, angka (boleh negatif) atau @username.",
+               "", None, None, None, None, False, "Berlaku untuk pengiriman berikutnya."),
+    SettingDef("TELEGRAM_NOTIFY_FINISHED", "boolean", "Notifikasi", "Notifikasi Job Selesai",
+               "TELEGRAM_NOTIFY_FINISHED", "Kirim pesan saat job selesai (termasuk sebagian klip gagal).",
+               "True", None, None, None, None, False, "Berlaku untuk job setelahnya."),
+    SettingDef("TELEGRAM_NOTIFY_FAILED", "boolean", "Notifikasi", "Notifikasi Job Gagal",
+               "TELEGRAM_NOTIFY_FAILED", "Kirim pesan saat worker menghentikan job karena error.",
+               "True", None, None, None, None, False, "Berlaku untuk job setelahnya."),
     # -- Social Publishing (OAuth client registrations; secrets encrypted) --
     SettingDef("SOCIAL_YOUTUBE_CLIENT_ID", "string", "Social Publishing", "YouTube OAuth Client ID",
                "SOCIAL_YOUTUBE_CLIENT_ID", "Client ID aplikasi Desktop dari Google Cloud Console. Kosong = YouTube connect nonaktif.",
@@ -462,6 +492,7 @@ class AppSettings:
         self._check_unknown([key])
         parsed = _parse(key, "" if value is None else str(value))
         self._check_cross_field(key, parsed)
+        self._validate_telegram({key: parsed})
         parsed = self._check_ai_prefs({key: parsed})[key]
         stored = encrypt_secret(parsed) if DEFS[key].type == "secret" else str(parsed)
         if self.client is None:
@@ -476,6 +507,7 @@ class AppSettings:
         self._check_unknown(keys)
         parsed = {key: _parse(key, "" if value is None else str(value)) for key, value in values.items()}
         self._check_cross_field_bulk(parsed)
+        self._validate_telegram(parsed)
         parsed = self._check_ai_prefs(parsed)
         if self.client is None:
             raise ConfigurationError("Settings storage is not available")
@@ -491,6 +523,12 @@ class AppSettings:
 
     def reset(self, key: str) -> None:
         self._check_unknown([key])
+        if key in {"TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"} and bool(
+            self._safe_get("TELEGRAM_ENABLED", False)
+        ):
+            raise ValidationError(
+                "Nonaktifkan notifikasi Telegram sebelum menghapus Bot Token atau Chat ID."
+            )
         if self.client is None:
             raise ConfigurationError("Settings storage is not available")
         self.client.hdel(SETTINGS_HASH, key)
@@ -573,6 +611,13 @@ class AppSettings:
 
     def _after_write(self, keys: list[str]) -> None:
         """API key change invalidates the model registry (AJ)."""
+        if set(keys) & TELEGRAM_KEYS:
+            try:
+                from .notifications import clear_last_error
+
+                clear_last_error(self.client)
+            except Exception:
+                logger.warning("telegram_status_reset_failed", exc_info=True)
         if "GEMINI_API_KEY" not in keys:
             return
         try:
@@ -581,6 +626,34 @@ class AppSettings:
             invalidate_registry(self.client)
         except Exception:
             logger.warning("model_registry_invalidation_failed", exc_info=True)
+    # -- Telegram validation ---------------------------------------------------
+    def _validate_telegram(self, overrides: dict[str, Any]) -> None:
+        """Validate notification settings atomically with the write.
+
+        Uses the incoming values for touched keys and the resolved stored
+        values for the rest, so enabling without credentials — or storing a
+        malformed token/chat ID — is rejected before anything is committed.
+        """
+        if not (set(overrides) & TELEGRAM_KEYS):
+            return
+
+        def current(key: str) -> Any:
+            if key in overrides:
+                return overrides[key]
+            return self._safe_get(key, DEFS[key].default)
+
+        chat_id = str(current("TELEGRAM_CHAT_ID") or "").strip()
+        token = str(current("TELEGRAM_BOT_TOKEN") or "").strip()
+        enabled = bool(current("TELEGRAM_ENABLED"))
+        if chat_id and not TELEGRAM_CHAT_ID_PATTERN.match(chat_id):
+            raise ValidationError("Chat ID harus angka (boleh negatif) atau @username.")
+        if token and not TELEGRAM_TOKEN_PATTERN.match(token):
+            raise ValidationError("Format Bot Token tidak valid (contoh: 123456789:AA...).")
+        if enabled and not chat_id:
+            raise ValidationError("Chat ID wajib diisi saat notifikasi diaktifkan.")
+        if enabled and not token:
+            raise ValidationError("Bot Token wajib diisi saat notifikasi diaktifkan.")
+
     # -- cross-field validation ----------------------------------------------
     def _effective_pair(self, overrides: dict[str, Any]) -> tuple[float, float]:
         lo = overrides.get("MIN_CLIP_DURATION_SECONDS", self.get("MIN_CLIP_DURATION_SECONDS"))
@@ -623,6 +696,24 @@ class AppSettings:
             seeded.append(item.key)
         if seeded:
             logger.info("Migrated %d settings from environment.", len(seeded))
+        # One-time budget retune: only values equal to the old defaults are
+        # touched, so deliberate custom values survive untouched.
+        for key, old, new in (
+            ("GEMINI_MAX_ATTEMPTS", "25", "18"),
+            ("GEMINI_RETRY_MAX_ATTEMPTS", "2", "1"),
+        ):
+            if self.stored_raw(key) == old:
+                self.client.hset(SETTINGS_HASH, key, new)
+                self._touch_meta(key)
+                seeded.append(key)
+        try:
+            timeout_raw = self.stored_raw("GEMINI_TIMEOUT_SECONDS")
+            if timeout_raw is not None and float(timeout_raw) == 30.0:
+                self.client.hset(SETTINGS_HASH, "GEMINI_TIMEOUT_SECONDS", "90")
+                self._touch_meta("GEMINI_TIMEOUT_SECONDS")
+                seeded.append("GEMINI_TIMEOUT_SECONDS")
+        except (TypeError, ValueError):
+            pass
         return seeded
 
     def _touch_meta(self, key: str) -> None:

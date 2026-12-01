@@ -68,6 +68,7 @@ class SchemaTests(unittest.TestCase):
             "AI_MODEL_MODE", "AI_PRIMARY_MODEL", "AI_FALLBACK_MODELS",
             "AI_FREE_TIER_ONLY",
             "GEMINI_MAX_ATTEMPTS", "GEMINI_RETRY_MAX_ATTEMPTS",
+            "GEMINI_TOTAL_BUDGET_SECONDS",
             "GEMINI_RETRY_BASE_DELAY_MS", "GEMINI_RETRY_MAX_DELAY_MS",
             "GEMINI_RETRY_JITTER_RATIO", "GEMINI_REQUEST_TIMEOUT_MS",
             "GEMINI_CIRCUIT_FAILURE_THRESHOLD", "GEMINI_CIRCUIT_COOLDOWN_MS",
@@ -89,6 +90,9 @@ class SchemaTests(unittest.TestCase):
             "SOCIAL_INSTAGRAM_APP_ID", "SOCIAL_INSTAGRAM_APP_SECRET",
             "SOCIAL_PUBLIC_MEDIA_BASE_URL",
             "SOCIAL_OAUTH_HOST", "SOCIAL_OAUTH_PORT",
+            "TELEGRAM_ENABLED", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
+            "TELEGRAM_NOTIFY_FINISHED", "TELEGRAM_NOTIFY_FAILED",
+            "AI_FALLBACK_ON_FAILURE",
         }
         self.assertEqual(set(DEFS), expected)
 
@@ -105,6 +109,10 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(DEFS["WHISPER_MODEL"].category, "Transcript & LLM")
         self.assertEqual(DEFS["TRANSCRIPT_SOURCE"].default, "youtube_first")
         self.assertEqual(DEFS["LOG_LEVEL"].default, "INFO")
+        self.assertEqual(DEFS["AI_FALLBACK_ON_FAILURE"].default, "True")
+        self.assertEqual(DEFS["GEMINI_MAX_ATTEMPTS"].default, "18")
+        self.assertEqual(DEFS["GEMINI_RETRY_MAX_ATTEMPTS"].default, "1")
+        self.assertEqual(DEFS["GEMINI_TOTAL_BUDGET_SECONDS"].default, "300")
         self.assertEqual(DEFS["MAX_CLIPS"].default, "3")
         self.assertEqual(DEFS["MIN_CLIP_DURATION_SECONDS"].default, "30")
         self.assertEqual(DEFS["MAX_CLIP_DURATION_SECONDS"].default, "60")
@@ -166,6 +174,26 @@ class MigrationTests(unittest.TestCase):
         with patch.dict(os.environ, {"MAX_CLIPS": "banana"}):
             seeded = AppSettings(redis).migrate_from_env()
         self.assertNotIn("MAX_CLIPS", seeded)
+
+    def test_migrate_retunes_only_legacy_defaults(self):
+        redis = FakeRedis()
+        redis.hset("gaeclip:settings", "GEMINI_MAX_ATTEMPTS", "25")
+        redis.hset("gaeclip:settings", "GEMINI_RETRY_MAX_ATTEMPTS", "4")
+        AppSettings(redis).migrate_from_env()
+        self.assertEqual(AppSettings(redis).get("GEMINI_MAX_ATTEMPTS"), 18)
+        # Deliberate custom retry value must survive.
+        self.assertEqual(AppSettings(redis).get("GEMINI_RETRY_MAX_ATTEMPTS"), 4)
+
+    def test_migrate_retunes_legacy_timeout_only(self):
+        redis = FakeRedis()
+        redis.hset("gaeclip:settings", "GEMINI_TIMEOUT_SECONDS", "30")
+        AppSettings(redis).migrate_from_env()
+        self.assertEqual(AppSettings(redis).get("GEMINI_TIMEOUT_SECONDS"), 90)
+
+        custom = FakeRedis()
+        custom.hset("gaeclip:settings", "GEMINI_TIMEOUT_SECONDS", "45")
+        AppSettings(custom).migrate_from_env()
+        self.assertEqual(AppSettings(custom).get("GEMINI_TIMEOUT_SECONDS"), 45)
 
 
 class ValidationTests(unittest.TestCase):

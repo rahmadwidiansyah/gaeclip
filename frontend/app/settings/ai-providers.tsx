@@ -299,6 +299,9 @@ export default function AiProvidersSection({
           <button type="button" className="btn btn-text btn-sm" onClick={() => void wrap("reload", () => reloadHealth())} disabled={busy !== null} title="Segarkan status kesehatan">
             <Icon name="refresh" size={15} /> Segarkan
           </button>
+          <button type="button" className="btn btn-text btn-sm" onClick={() => void wrap("reset-health", () => resetProviderHealth(apiBase), "Health semua provider direset")} disabled={busy !== null} title="Reset circuit/cooldown semua provider">
+            Reset health
+          </button>
           <button type="button" className="btn btn-tonal btn-sm" onClick={() => setShowAdd(true)} disabled={busy !== null}>
             <Icon name="plus" size={14} /> Tambah
           </button>

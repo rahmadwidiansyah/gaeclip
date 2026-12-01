@@ -517,6 +517,34 @@ export default function JobDetailPage() {
         )}
       </Collapsible>
 
+      {/* ── 6. Log progres (live via useJob polling) ── */}
+      <Collapsible
+        title="Log Progres"
+        subtitle="Riwayat stage dan detail saat job berjalan"
+        defaultOpen={!terminal}
+        badge={job.events?.length ? (
+          <span className="chip">{job.events.length} entri</span>
+        ) : undefined}
+      >
+        {!job.events || job.events.length === 0 ? (
+          <EmptyState
+            icon="circle"
+            title="Belum ada catatan progres"
+            hint="Log akan muncul saat worker mulai memproses job ini."
+          />
+        ) : (
+          <ol className="event-list" aria-label="Log progres job">
+            {[...job.events].reverse().map((event, index) => (
+              <li key={`${event.created_at}-${index}`}>
+                <span className="event-time">{formatTime(event.created_at)}</span>
+                <span className="event-stage">{event.status || event.stage}</span>
+                <span>{event.detail || event.stage}</span>
+              </li>
+            ))}
+          </ol>
+        )}
+      </Collapsible>
+
       {recreateOpen && (
         <div className="dialog-scrim" onClick={() => !recreating && setRecreateOpen(false)} role="presentation">
           <div className="dialog" role="alertdialog" aria-modal="true" aria-label="Recreate job" onClick={(e) => e.stopPropagation()}>

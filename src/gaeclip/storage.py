@@ -37,6 +37,10 @@ class JobStorage:
             raise ValidationError("Job path escapes storage root")
 
     def create(self) -> Path:
+        if self.job_root.exists():
+            raise ValidationError(
+                f"Folder job sudah ada: {self.job_root} — job ini sudah pernah diproses"
+            )
         self.job_root.mkdir(parents=True, exist_ok=False)
         os.chmod(self.job_root, 0o700)
         return self.job_root

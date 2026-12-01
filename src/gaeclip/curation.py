@@ -3,11 +3,11 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Callable, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError as PydanticValidationError
 
-from .errors import CancelledError, ValidationError
+from .errors import AiCurationError, CancelledError, ExternalCommandError, ValidationError
 from .schemas import CandidateClip, TranscriptLine
 from .titles import TITLE_PROMPT_RULES, finalize_titles, normalize_title
 
@@ -219,6 +219,42 @@ def build_prompt(
     ).format(discover=discover, min_duration=min_duration, max_duration=max_duration)
 
 
+STRICT_JSON_RETRY_SUFFIX = (
+    "\n\nOUTPUT CONTRACT (retry): return ONLY a raw JSON object, no markdown "
+    "fences and no commentary. The `candidates` array MUST be non-empty. "
+    "Use only line IDs that literally appear in TRANSCRIPT_DATA. If a region "
+    "is unsuitable, choose another one; do not return an empty array."
+)
+
+
+_CANDIDATE_KEYS = ("candidates", "clips", "segments", "results", "data")
+
+
+def _candidate_array(payload: dict) -> list | None:
+    for key in _CANDIDATE_KEYS:
+        value = payload.get(key)
+        if isinstance(value, list):
+            return value
+    return None
+
+
+def _diagnose_response(raw: str) -> str:
+    """Ringkasan aman untuk log: tanpa transkrip, title, atau konten mentah."""
+    text = str(raw or "").strip()
+    info = f"chars={len(text)} json=false candidates=none"
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return info
+    if isinstance(data, list):
+        return f"chars={len(text)} json=array candidates={len(data)}"
+    if not isinstance(data, dict):
+        return f"chars={len(text)} json={type(data).__name__} candidates=invalid"
+    candidates = _candidate_array(data)
+    count = len(candidates) if isinstance(candidates, list) else -1
+    return f"chars={len(text)} json=object candidates={count if count >= 0 else 'invalid'}"
+
+
 def parse_provider_response(
     raw: str,
     lines: list[TranscriptLine],
@@ -269,11 +305,14 @@ def parse_discovery_pool(
         payload = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise ValidationError("LLM returned invalid JSON") from exc
-    if not isinstance(payload, dict) or not isinstance(payload.get("candidates"), list):
+    if isinstance(payload, list):
+        payload = {"candidates": payload}
+    candidates = _candidate_array(payload) if isinstance(payload, dict) else None
+    if candidates is None:
         raise ValidationError("LLM response does not match the curation schema")
     lines_by_id = {line.line_id: line for line in lines}
     pool: list[dict] = []
-    for raw_item in payload["candidates"]:
+    for raw_item in candidates:
         if not isinstance(raw_item, dict):
             continue
         # Backend-computed score (§15): when the model sends a semantic
@@ -360,6 +399,7 @@ class GeminiCurator:
         pool_ctx=None,
         discovery_max: int | None = None,
         input_char_limit: int | None = None,
+        max_output_tokens: int | None = None,
     ):
         if not api_key and pool_ctx is None:
             raise ValidationError("GEMINI_API_KEY is required for Gemini curation")
@@ -385,6 +425,7 @@ class GeminiCurator:
         self.discovery_max = discovery_max or min(
             CURATION_DISCOVERY_MAX, max(10, max_clips * 4))
         self.input_char_limit = input_char_limit
+        self.max_output_tokens = max_output_tokens
 
     def _chunk_transcript(self, transcript: list[TranscriptLine],
                           ) -> list[list[TranscriptLine]]:
@@ -559,23 +600,43 @@ class GeminiCurator:
                 max_clips=self.max_clips,
                 discovery_max=self.discovery_max,
             )
-            try:
-                response, meta = generate_via_pool(
-                    ctx.providers,
-                    task_type="curation",
-                    contents=prompt,
-                    config=ctx.config,
-                    health=ctx.health,
-                    job_id=ctx.job_id,
-                    temperature=0.2,
-                )
-            except PoolExhausted as exc:
-                raise exc.last_error if exc.last_error is not None else exc
+            def _request(text: str) -> tuple[Any, dict]:
+                try:
+                    return generate_via_pool(
+                        ctx.providers,
+                        task_type="curation",
+                        contents=text,
+                        config=ctx.config,
+                        health=ctx.health,
+                        job_id=ctx.job_id,
+                        temperature=0.2,
+                        max_output_tokens=self.max_output_tokens,
+                    )
+                except PoolExhausted as exc:
+                    last = _short_reason(str(exc.last_error), 220) if exc.last_error else "no last error"
+                    detail = f"{last} | {_short_reason(exc.report, 500)}"
+                    failure = ExternalCommandError(detail)
+                    failure.code = getattr(exc.last_error, "code", None)
+                    raise failure from exc
+
+            response, meta = _request(prompt)
             raw = response.text
             if not raw:
                 raise ValidationError("LLM returned an empty curation response")
-            valid, invalid = parse_discovery_pool(
-                raw, chunk, self.min_duration, self.max_duration)
+            try:
+                valid, invalid = parse_discovery_pool(
+                    raw, chunk, self.min_duration, self.max_duration)
+            except ValidationError as exc:
+                logger.warning(
+                    "[CURATION_RESPONSE_REJECTED] reason=%s %s",
+                    _short_reason(exc), _diagnose_response(raw),
+                )
+                response, meta = _request(prompt + STRICT_JSON_RETRY_SUFFIX)
+                raw = response.text
+                if not raw:
+                    raise ValidationError("LLM returned an empty curation response on retry")
+                valid, invalid = parse_discovery_pool(
+                    raw, chunk, self.min_duration, self.max_duration)
             for entry in invalid:
                 logger.info("[CURATION_VALIDATION] rejected %s reason=%s lines=%s->%s",
                             entry.get("candidate_id"), entry.get("reason"),
@@ -690,13 +751,15 @@ def curate_with_fallback(
     heatmap: list[dict] | None = None,
     skipped_reason: str | None = None,
     skip_kind: str | None = None,
+    strict_ai: bool = False,
+    on_event: Callable[[str, str, str], None] | None = None,
 ) -> CurationResult:
     """Fallback hierarchy (§60, monotonic §93): AI -> heatmap ->
     transcript heuristic -> deterministic.
 
-    Never raises for curation problems; always returns the highest usable
-    level and records the full downgrade chain (§62-63) plus observability
-    (§91). Renderer never learns which level produced the clips (§1).
+    With ``strict_ai`` the hierarchy stops at AI: any AI failure (or skip)
+    raises ``AiCurationError`` instead of falling back. ``on_event`` lets the
+    caller surface curation milestones in the job progress log.
     """
     import time
 
@@ -737,17 +800,23 @@ def curate_with_fallback(
             ai_detail = f"Respons AI tidak valid: {_short_reason(exc)}"
             failure_kind = classify_gemini_error(exc)
             logger.warning("LLM curation response rejected (%s); using fallback", failure_kind)
+            if on_event:
+                on_event("curating", "AI ditolak", f"{failure_kind}: {ai_detail}")
             result = None
         except Exception as exc:
-            ai_detail = f"AI gagal: {_short_reason(exc)}"
+            ai_detail = f"AI gagal: {_short_reason(exc, 600)}"
             failure_kind = classify_gemini_error(exc)
             logger.warning("LLM curation failed (%s); using fallback", failure_kind)
+            if on_event:
+                on_event("curating", "AI gagal", f"{failure_kind}: {ai_detail}")
             result = None
         if result is not None and result.candidates:
             from dataclasses import replace
 
             logger.info("[CURATION_LEVEL] level=AI status=success candidates=%d",
                         len(result.candidates))
+            if on_event:
+                on_event("curating", "AI siap", f"AI memilih {len(result.candidates)} kandidat")
             return _finish(replace(
                 result,
                 curation_method="ai",
@@ -782,6 +851,12 @@ def curate_with_fallback(
         failure_kind = "unknown_ai_error"
         ai_detail = "AI tidak dicoba (tanpa API key atau transkrip terlalu panjang)"
         chain.append({"level": "ai", "status": "skipped", "reason": ai_detail})
+
+    if chain[-1]["status"] == "skipped" and on_event:
+        on_event("curating", "AI dilewati", ai_detail or "AI tidak dicoba")
+
+    if strict_ai and chain[-1]["status"] != "success":
+        raise AiCurationError(f"{failure_kind}: {ai_detail or 'AI tidak tersedia'}")
 
     markers, heatmap_stats = normalize_heatmap(heatmap)
     heatmap_ok = bool(markers) and heatmap_stats["positive_markers"] > 0
@@ -821,6 +896,9 @@ def curate_with_fallback(
             chosen_ids = {item["candidate_id"] for item in selected}
             logger.info("[CURATION_LEVEL] level=HEATMAP status=success candidates=%d",
                         len(candidates))
+            if on_event:
+                on_event("curating", "Fallback heatmap",
+                         f"AI tidak tersedia · {len(candidates)} kandidat dari heatmap penonton")
             return _finish(CurationResult(
                 candidates=candidates,
                 source="fallback",
@@ -873,6 +951,9 @@ def curate_with_fallback(
         heuristic_selected.sort(key=lambda item: item.start)
         logger.info("[CURATION_LEVEL] level=HEURISTIC status=success candidates=%d",
                     len(heuristic_selected))
+        if on_event:
+            on_event("curating", "Fallback heuristic",
+                     f"AI tidak tersedia · skor {best:.2f} · {len(heuristic_selected)} kandidat")
         return _finish(CurationResult(
             candidates=heuristic_selected,
             source="fallback",
@@ -902,6 +983,9 @@ def curate_with_fallback(
 
     # LEVEL 4 — deterministic last resort (never claims intelligence).
     logger.info("[CURATION_LEVEL] level=DETERMINISTIC status=selected (heuristic best=%.3f)", best)
+    if on_event:
+        on_event("curating", "Fallback deterministik",
+                 "AI, heatmap, dan heuristic tidak tersedia · memakai timing transkrip")
     deterministic_selected = deterministic_candidates(
         transcript,
         min_duration=min_duration,
