@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import logging
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from collections.abc import Callable
 from pathlib import Path
@@ -9,7 +12,8 @@ logger = logging.getLogger(__name__)
 
 from .config import Settings
 from .curation import CurationResult, GeminiCurator, curate_with_fallback
-from .downloader import download_audio, download_subtitles, download_video_section, video_metadata
+from .downloader import (StreamUrlCache, download_audio, download_subtitles,
+                         download_video_section, video_metadata)
 from .errors import CancelledError, ValidationError
 from .media import render_static_vertical, subtitle_chars_per_line
 from .storage import JobStorage, new_job_id
@@ -144,7 +148,7 @@ def _log_framing_qc(output: Path, clip_id: str, job_name: str,
 
 def _clip_metadata_best_effort(*, lines, candidate, metadata, language,
                                 duration_seconds, client, settings, ai_chain,
-                                job_id, index, total) -> dict:
+                                job_id, index, total, pool_ctx=None) -> dict:
     """Generate publication metadata for one finished clip (never raises).
 
     Runs inline after render using in-memory context only: the candidate's
@@ -174,7 +178,8 @@ def _clip_metadata_best_effort(*, lines, candidate, metadata, language,
                 job_id, candidate.candidate_id, index + 1, total)
     try:
         return generate_clip_metadata_safe(
-            ctx, client=client, settings=settings, ai_chain=ai_chain)
+            ctx, client=client, settings=settings, ai_chain=ai_chain,
+            pool_ctx=pool_ctx)
     except Exception as exc:
         # generate_clip_metadata_safe only lets CancelledError through, but
         # keep this frame total-safe: metadata must never fail a clip.
@@ -264,6 +269,9 @@ def generate_from_url(
             return False
         return live is None or live.status == "cancelled"
     source_dir = job_root / "source"
+    # Per-job stream URL cache: all clips share one resolved yt-dlp pair
+    # (single-flight) instead of spawning yt-dlp per clip.
+    stream_cache = StreamUrlCache()
     if progress:
         progress("metadata", 15)
     metadata = video_metadata(url, yt_dlp=yt_dlp)
@@ -488,10 +496,19 @@ def generate_from_url(
                 except TypeError:
                     progress("transcribing", 35)
             audio = download_audio(url, source_dir, yt_dlp=yt_dlp)
-            lines = transcribe_with_whisper(audio, model_name=settings.whisper_model, language=language,
-                                            should_cancel=should_cancel,
-                                            on_progress=_on_transcribe if progress else None,
-                                            total_duration=duration)
+            try:
+                lines = transcribe_with_whisper(audio, model_name=settings.whisper_model, language=language,
+                                                should_cancel=should_cancel,
+                                                on_progress=_on_transcribe if progress else None,
+                                                total_duration=duration)
+            finally:
+                # Audio is only needed for transcription; the transcript is
+                # already persisted (cache + job transcript.json), so drop it
+                # instead of leaving hundreds of MB per job behind.
+                try:
+                    Path(audio).unlink(missing_ok=True)
+                except OSError:
+                    pass
         finally:
             if cache is not None and locked:
                 cache.release_lock(source_key, config_hash, owner)
@@ -606,75 +623,178 @@ def generate_from_url(
             progress(stage, pct)
 
     def _sync_tasks() -> None:
-        if on_clip_task is not None:
-            on_clip_task(clip_tasks)
+        if on_clip_task is None:
+            return
+        # Serialize snapshots: the callback writes to the job record, so it
+        # must not run concurrently from multiple clip threads.
+        with clip_tasks_lock:
+            on_clip_task(list(clip_tasks))
 
-    clip_tasks: list[ClipTask] = []
-    for index, candidate in enumerate(curation.candidates):
-        if should_cancel():
+    # One task record per candidate, preallocated in curation order so the
+    # UI roadmap stays deterministic even when clips finish out of order.
+    clip_tasks: list[ClipTask] = [
+        ClipTask(clip_id=c.candidate_id, title=c.title,
+                 score=c.score, reason=c.reason)
+        for c in curation.candidates
+    ]
+    # Re-entrant: both locks guard calls into caller-supplied callbacks
+    # (DB/event writers) which may fire progress or task updates themselves.
+    clip_tasks_lock = threading.RLock()
+    progress_lock = threading.RLock()
+    progress_floor = {"pct": 0}
+    cancel_event = threading.Event()
+    results: dict[int, GeneratedClip] = {}
+
+    def _emit_locked(stage: str, pct: int, detail: str | None = None,
+                     current: int = 0, total_clips: int = 0) -> None:
+        """Thread-safe progress that never moves the bar backwards."""
+        with progress_lock:
+            pct = max(pct, progress_floor["pct"])
+            progress_floor["pct"] = pct
+            _emit(stage, pct, detail, current, total_clips)
+
+    def _check_cancel() -> None:
+        if cancel_event.is_set() or should_cancel():
             raise CancelledError("Job dibatalkan pengguna")
-        task = ClipTask(
-            clip_id=candidate.candidate_id, title=candidate.title,
-            score=candidate.score, reason=candidate.reason,
+
+    download_conc = max(1, int(getattr(settings, "clip_download_concurrency", 2)))
+    configured_process = int(getattr(settings, "clip_process_concurrency", 0) or 0)
+    if configured_process <= 0:
+        configured_process = (1 if os.getenv("GAECLIP_RUNTIME", "server").lower() == "desktop"
+                              else min(2, max(1, (os.cpu_count() or 4) // 2)))
+    process_conc = max(1, min(configured_process, max(1, total)))
+    download_sem = threading.Semaphore(download_conc)
+    process_sem = threading.Semaphore(process_conc)
+
+    from .media import resolve_ffmpeg_threads
+
+    ffmpeg_threads = resolve_ffmpeg_threads(process_conc)
+    logger.info(
+        "Job %s clip pipeline: download_concurrency=%d process_concurrency=%d "
+        "ffmpeg_threads=%s clips=%d",
+        storage.job_root.name, download_conc, process_conc,
+        ffmpeg_threads, total,
+    )
+
+    # Branding assets are identical for every clip: validate/font/avatar
+    # prep runs once per job instead of once per clip.
+    brand_cfg = branding or {}
+    norm_brand = None
+    brand_avatar_circle = None
+    if brand_cfg.get("enabled"):
+        from .branding import (
+            prepare_avatar,
+            resolve_brand_font,
+            validate_brand_config,
         )
-        # progress 55..95 spread across clips so the bar never looks stuck
-        dl_progress = 55 + int(20 * index / max(1, total))
-        _emit("downloading", dl_progress, f"Mengunduh clip {index + 1}/{total}", index, total)
+        from .channel_avatar import (
+            assets_dir as _brand_assets_dir,
+            fetch_channel_avatar,
+            resolve_asset_path,
+        )
+
         try:
-            start = max(0, candidate.start - settings.clip_buffer_seconds)
-            end = candidate.end + settings.clip_buffer_seconds
-            if duration is not None:
-                end = min(end, duration)
-            if not end > start:
-                raise ValidationError(
-                    f"Candidate {candidate.candidate_id} is empty after clamping to source duration"
-                )
+            norm_brand = validate_brand_config(brand_cfg)
+            resolve_brand_font()
+            avatar_src = None
+            asset = norm_brand.get("avatar_asset")
+            if asset:
+                avatar_src = resolve_asset_path(
+                    asset, _brand_assets_dir(settings.storage_root))
+                if avatar_src is None:
+                    logger.warning(
+                        "Job %s branding: asset %r tidak ditemukan; fallback tanpa avatar",
+                        storage.job_root.name, asset)
+            if avatar_src is None and norm_brand.get("channel_name"):
+                avatar_src = fetch_channel_avatar(
+                    brand_cfg.get("channel_id"),
+                    brand_cfg.get("channel_url"),
+                    _brand_assets_dir(settings.storage_root))
+            if avatar_src is not None:
+                output_dir.mkdir(parents=True, exist_ok=True)
+                brand_avatar_circle = prepare_avatar(
+                    avatar_src, 512, output_dir / "_brand_avatar.png")
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+
+    def _process_clip(index: int, candidate) -> GeneratedClip | None:
+        task = clip_tasks[index]
+        _check_cancel()
+        start = max(0, candidate.start - settings.clip_buffer_seconds)
+        end = candidate.end + settings.clip_buffer_seconds
+        if duration is not None:
+            end = min(end, duration)
+        if not end > start:
+            raise ValidationError(
+                f"Candidate {candidate.candidate_id} is empty after clamping to source duration"
+            )
+        # Keep test doubles / older callables with positional-only or strict
+        # signatures working: only forward the cache when it is accepted.
+        download_extra: dict = {}
+        try:
+            import inspect
+
+            if "stream_cache" in inspect.signature(
+                    download_video_section).parameters:
+                download_extra["stream_cache"] = stream_cache
+        except (TypeError, ValueError):
+            pass
+
+        with download_sem:
+            _check_cancel()
             task.status = "downloading"
             task.stage_detail = f"Mengunduh clip {index + 1}/{total}"
-            clip_tasks.append(task)
             _sync_tasks()
+            _emit_locked("downloading", 55 + int(20 * index / max(1, total)),
+                         f"Mengunduh clip {index + 1}/{total}", index, total)
             source = download_video_section(
                 url, source_dir, start, end, candidate.candidate_id, yt_dlp=yt_dlp,
+                **download_extra,
             )
-            subtitle_file: Path | None = None
-            if burn_subtitles:
-                from .media import resolve_output_geometry
-                from .subtitle_style import resolve_subtitle_config
 
-                try:
-                    out_w, out_h = resolve_output_geometry(source)
-                    style_cfg = resolve_subtitle_config(
-                        subtitle_style, subtitle_position, out_w, out_h,
-                    )
-                except ValueError as exc:
-                    raise ValidationError(str(exc)) from exc
-                subtitle_file = output_dir / f"{candidate.candidate_id}.ass"
-                output_dir.mkdir(parents=True, exist_ok=True)
-                write_ass(
-                    lines, subtitle_file, offset=start, clip_duration=end - start,
-                    max_chars=subtitle_chars_per_line(out_w, out_h),
-                    width=out_w, height=out_h,
-                    style=subtitle_style, position=subtitle_position,
-                    max_words=normalize_max_words_per_line(subtitle_max_words_per_line),
+        subtitle_file: Path | None = None
+        out_w = out_h = 0
+        if burn_subtitles:
+            from .media import resolve_output_geometry
+            from .subtitle_style import resolve_subtitle_config
+
+            try:
+                out_w, out_h = resolve_output_geometry(source)
+                style_cfg = resolve_subtitle_config(
+                    subtitle_style, subtitle_position, out_w, out_h,
                 )
-                logger.info(
-                    "Job %s clip %s subtitle: style=%s position=%s format=ass "
-                    "font=%s size=%d alignment=%d video=%dx%d max_words=%d",
-                    storage.job_root.name, candidate.candidate_id,
-                    style_cfg.style, style_cfg.position, style_cfg.font_name,
-                    style_cfg.font_size, style_cfg.alignment, out_w, out_h,
-                    normalize_max_words_per_line(subtitle_max_words_per_line),
-                )
-            else:
-                output_dir.mkdir(parents=True, exist_ok=True)
-            output = output_dir / f"{candidate.candidate_id}.mp4"
+            except ValueError as exc:
+                raise ValidationError(str(exc)) from exc
+            subtitle_file = output_dir / f"{candidate.candidate_id}.ass"
+            output_dir.mkdir(parents=True, exist_ok=True)
+            write_ass(
+                lines, subtitle_file, offset=start, clip_duration=end - start,
+                max_chars=subtitle_chars_per_line(out_w, out_h),
+                width=out_w, height=out_h,
+                style=subtitle_style, position=subtitle_position,
+                max_words=normalize_max_words_per_line(subtitle_max_words_per_line),
+            )
+            logger.info(
+                "Job %s clip %s subtitle: style=%s position=%s format=ass "
+                "font=%s size=%d alignment=%d video=%dx%d max_words=%d",
+                storage.job_root.name, candidate.candidate_id,
+                style_cfg.style, style_cfg.position, style_cfg.font_name,
+                style_cfg.font_size, style_cfg.alignment, out_w, out_h,
+                normalize_max_words_per_line(subtitle_max_words_per_line),
+            )
+        else:
+            output_dir.mkdir(parents=True, exist_ok=True)
+        output = output_dir / f"{candidate.candidate_id}.mp4"
+
+        with process_sem:
+            _check_cancel()
             render_progress = 75 + int(20 * index / max(1, total))
             render_detail = (
                 f"Merender clip {index + 1}/{total} (9:16 + subtitle)"
                 if burn_subtitles
                 else f"Merender clip {index + 1}/{total} (9:16 tanpa subtitle)"
             )
-            _emit("rendering", render_progress, render_detail, index + 1, total)
+            _emit_locked("rendering", render_progress, render_detail, index + 1, total)
             task.status = "rendering"
             task.stage_detail = render_detail
             _sync_tasks()
@@ -762,60 +882,25 @@ def generate_from_url(
             keyframes = list(getattr(plan, "keyframes", []) or [])
             routed = False
             brand_plan = None
-            brand_cfg = branding or {}
-            if brand_cfg.get("enabled"):
-                from .branding import (
-                    prepare_avatar,
-                    resolve_brand_font,
-                    resolve_brand_plan,
-                    validate_brand_config,
-                )
-                from .channel_avatar import (
-                    assets_dir as _brand_assets_dir,
-                    fetch_channel_avatar,
-                    resolve_asset_path,
-                )
+            if norm_brand is not None:
+                from .branding import resolve_brand_plan
 
-                try:
-                    norm_brand = validate_brand_config(brand_cfg)
-                    resolve_brand_font()
-                    if burn_subtitles:
-                        geo_w, geo_h = out_w, out_h
-                    else:
-                        from .media import resolve_output_geometry as _brand_geo
+                if burn_subtitles:
+                    geo_w, geo_h = out_w, out_h
+                else:
+                    from .media import resolve_output_geometry as _brand_geo
 
-                        geo_w, geo_h = _brand_geo(source)
-                    avatar_src = None
-                    asset = norm_brand.get("avatar_asset")
-                    if asset:
-                        avatar_src = resolve_asset_path(
-                            asset, _brand_assets_dir(settings.storage_root))
-                        if avatar_src is None:
-                            logger.warning(
-                                "Job %s clip %s branding: asset %r tidak ditemukan; fallback tanpa avatar",
-                                storage.job_root.name, candidate.candidate_id, asset)
-                    if avatar_src is None and norm_brand.get("channel_name"):
-                        avatar_src = fetch_channel_avatar(
-                            brand_cfg.get("channel_id"),
-                            brand_cfg.get("channel_url"),
-                            _brand_assets_dir(settings.storage_root))
-                    circle = None
-                    if avatar_src is not None:
-                        circle = prepare_avatar(
-                            avatar_src, 512,
-                            output_dir / f"{candidate.candidate_id}_avatar.png")
-                    brand_plan = resolve_brand_plan(
-                        norm_brand, end - start, geo_w, geo_h, circle,
-                        burn_subtitles, out_fps)
-                    if brand_plan is not None:
-                        logger.info(
-                            "Job %s clip %s branding: template=%s window=%.1f-%.1fs avatar=%s",
-                            storage.job_root.name, candidate.candidate_id,
-                            brand_plan.template, brand_plan.window[0],
-                            brand_plan.window[1],
-                            "yes" if brand_plan.show_avatar else "no")
-                except ValueError as exc:
-                    raise ValidationError(str(exc)) from exc
+                    geo_w, geo_h = _brand_geo(source)
+                brand_plan = resolve_brand_plan(
+                    norm_brand, end - start, geo_w, geo_h, brand_avatar_circle,
+                    burn_subtitles, out_fps)
+                if brand_plan is not None:
+                    logger.info(
+                        "Job %s clip %s branding: template=%s window=%.1f-%.1fs avatar=%s",
+                        storage.job_root.name, candidate.candidate_id,
+                        brand_plan.template, brand_plan.window[0],
+                        brand_plan.window[1],
+                        "yes" if brand_plan.show_avatar else "no")
             if keyframes and len(keyframes) >= 2 and framing_mode.startswith("auto"):
                 try:
                     render_trajectory_vertical(
@@ -823,6 +908,7 @@ def generate_from_url(
                         duration=end - start, subtitles=subtitle_file,
                         preset=render_preset, crf=render_crf,
                         branding=brand_plan,
+                        ffmpeg_threads=ffmpeg_threads,
                     )
                     routed = True
                 except Exception as exc:
@@ -837,6 +923,7 @@ def generate_from_url(
                         source, output, instructions, subtitles=subtitle_file,
                         fps=out_fps, preset=render_preset, crf=render_crf,
                         branding=brand_plan,
+                        ffmpeg_threads=ffmpeg_threads,
                     )
                     if debug_framing:
                         from .autoframing import dump_active_speaker_log
@@ -863,38 +950,52 @@ def generate_from_url(
                         source, output, start=0, duration=end - start, subtitles=subtitle_file,
                         fps=out_fps, preset=render_preset, crf=render_crf,
                         branding=brand_plan,
+                        ffmpeg_threads=ffmpeg_threads,
                     )
+
+        # Per-clip temp artifacts are not needed after a successful render.
+        if not debug_framing:
             try:
-                size_bytes = output.stat().st_size
+                output.with_name(f"{output.stem}_crop.txt").unlink(missing_ok=True)
             except OSError:
-                size_bytes = None
-            _log_framing_qc(
-                output, candidate.candidate_id, storage.job_root.name,
-                expected_duration=end - start,
-                instructions=instructions or [],
-                plan=plan, debug_framing=debug_framing,
-                source=source, expected_fps=out_fps,
-            )
-            task.status = "done"
-            task.stage_detail = f"Clip {index + 1}/{total} selesai"
-            task.duration_seconds = round(end - start, 3)
-            task.size_bytes = size_bytes
-            _sync_tasks()
-            meta = _clip_metadata_best_effort(
-                lines=lines, candidate=candidate, metadata=metadata,
-                language=language, duration_seconds=round(end - start, 3),
-                client=redis_client, settings=settings, ai_chain=ai_chain,
-                job_id=storage.job_root.name, index=index, total=total,
-            )
-            clips.append(GeneratedClip(
-                candidate_id=candidate.candidate_id, path=output,
-                title=candidate.title, score=candidate.score, reason=candidate.reason,
-                start=candidate.start, end=candidate.end,
-                description=meta["description"],
-                hashtags=tuple(meta["hashtags"]),
-                metadata_source=meta["source"],
-                metadata_updated_at=meta["updated_at"],
-            ))
+                pass
+        try:
+            size_bytes = output.stat().st_size
+        except OSError:
+            size_bytes = None
+        _log_framing_qc(
+            output, candidate.candidate_id, storage.job_root.name,
+            expected_duration=end - start,
+            instructions=instructions or [],
+            plan=plan, debug_framing=debug_framing,
+            source=source, expected_fps=out_fps,
+        )
+        task.status = "done"
+        task.stage_detail = f"Clip {index + 1}/{total} selesai"
+        task.duration_seconds = round(end - start, 3)
+        task.size_bytes = size_bytes
+        _sync_tasks()
+        meta = _clip_metadata_best_effort(
+            lines=lines, candidate=candidate, metadata=metadata,
+            language=language, duration_seconds=round(end - start, 3),
+            client=redis_client, settings=settings, ai_chain=ai_chain,
+            job_id=storage.job_root.name, index=index, total=total,
+            pool_ctx=pool_ctx,
+        )
+        return GeneratedClip(
+            candidate_id=candidate.candidate_id, path=output,
+            title=candidate.title, score=candidate.score, reason=candidate.reason,
+            start=candidate.start, end=candidate.end,
+            description=meta["description"],
+            hashtags=tuple(meta["hashtags"]),
+            metadata_source=meta["source"],
+            metadata_updated_at=meta["updated_at"],
+        )
+
+    def _run_one(index: int, candidate) -> GeneratedClip | None:
+        task = clip_tasks[index]
+        try:
+            return _process_clip(index, candidate)
         except CancelledError:
             raise
         except Exception as exc:
@@ -904,12 +1005,55 @@ def generate_from_url(
             task.stage_detail = f"Clip {index + 1}/{total} gagal"
             task.error_code = code
             task.error_message = str(exc)
-            if task not in clip_tasks:
-                clip_tasks.append(task)
             _sync_tasks()
-            _emit("rendering", 75 + int(20 * index / max(1, total)),
-                  f"Clip {index + 1}/{total} gagal: {exc}", index + 1, total)
-            continue
+            _emit_locked("rendering", 75 + int(20 * index / max(1, total)),
+                         f"Clip {index + 1}/{total} gagal: {exc}", index + 1, total)
+            return None
+
+    _sync_tasks()
+    max_workers = max(1, download_conc + process_conc)
+    executor = ThreadPoolExecutor(max_workers=max_workers,
+                                  thread_name_prefix="gaeclip-clip")
+    try:
+        future_index = {
+            executor.submit(_run_one, index, candidate): index
+            for index, candidate in enumerate(curation.candidates)
+        }
+        for future in as_completed(future_index):
+            index = future_index[future]
+            try:
+                clip = future.result()
+            except CancelledError:
+                cancel_event.set()
+                for pending in future_index:
+                    pending.cancel()
+                raise
+            except Exception as exc:  # safety net: never lose a clip silently
+                logger.exception("Job %s clip index %d crashed: %s",
+                                 storage.job_root.name, index, exc)
+                continue
+            if clip is not None:
+                results[index] = clip
+    finally:
+        executor.shutdown(wait=True)
+
+    clips = [results[index] for index in sorted(results)]
+    if not debug_framing:
+        try:
+            for leftover in output_dir.glob("*_avatar.png"):
+                leftover.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if getattr(settings, "cleanup_intermediate_on_complete", False):
+        try:
+            for intermediate in output_dir.glob("*.ass"):
+                intermediate.unlink(missing_ok=True)
+            for intermediate in source_dir.glob("*.mp4"):
+                intermediate.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Job %s intermediate cleanup skipped: %s",
+                           storage.job_root.name, exc)
+
     if not clips and clip_tasks:
         first_error = next((task for task in clip_tasks if task.status == "failed"), None)
         if first_error is not None and first_error.error_message:

@@ -206,8 +206,6 @@ def process_job(job_id: str) -> None:
             "fallback_reason": result.curation.fallback_reason,
             "heatmap_used": result.curation.heatmap_used,
             "curation_method": result.curation.curation_method,
-            "ai_used": result.curation.ai_used,
-            "fallback_used": result.curation.fallback_used,
             "score_breakdown": breakdown,
             "fallback_chain": [dict(entry) for entry in (result.curation.fallback_chain or ())],
             "algorithm_version": result.curation.algorithm_version,

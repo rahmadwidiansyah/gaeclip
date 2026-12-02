@@ -90,9 +90,21 @@ class LocalJobRunner:
         return JobRepository(make_client())
 
     def _max_concurrent(self) -> int:
+        env = os.getenv("LOCAL_WORKER_CONCURRENCY")
+        if env not in (None, ""):
+            try:
+                return max(1, int(env))
+            except ValueError:
+                return 1
+        # Desktop default mirrors the shared MAX_CONCURRENT_JOBS setting so
+        # the UI toggle actually bounds in-process jobs (env still wins for
+        # explicit operator overrides).
         try:
-            return max(1, int(os.getenv("LOCAL_WORKER_CONCURRENCY", "1")))
-        except ValueError:
+            from ..app_settings import AppSettings
+
+            value = int(AppSettings(self._repository().client).get("MAX_CONCURRENT_JOBS"))
+            return max(1, min(16, value))
+        except Exception:
             return 1
 
     def submit(self, job_id: str, task_name: str = "process_job") -> str:
@@ -103,9 +115,10 @@ class LocalJobRunner:
         return task_id
 
     def _pump(self) -> None:
+        limit = self._max_concurrent()
         with self._lock:
             running = sum(1 for thread in self._threads.values() if thread.is_alive())
-            while self._queued and running < self._max_concurrent():
+            while self._queued and running < limit:
                 task_id, task_name, job_id = self._queued.pop(0)
                 if job_id in self._cancelled:
                     self._cancelled.discard(job_id)

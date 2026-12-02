@@ -56,6 +56,11 @@ class Settings:
     job_rate_limit_per_minute: int = 60
     audit_max_bytes: int = 50 * 1024 * 1024
     signed_url_secret: str = ""
+    # Per-clip pipeline concurrency. Download is I/O-bound (safe to overlap);
+    # processing covers framing/render and defaults conservatively.
+    clip_download_concurrency: int = 2
+    clip_process_concurrency: int = 0  # 0 = auto (desktop 1, server cpu//2)
+    cleanup_intermediate_on_complete: bool = False
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -107,9 +112,24 @@ class Settings:
             job_rate_limit_per_minute=_int("JOB_RATE_LIMIT_PER_MINUTE", 60),
             audit_max_bytes=_int("AUDIT_MAX_BYTES", 50 * 1024 * 1024),
             signed_url_secret=os.getenv("SIGNED_URL_SECRET", "").strip(),
+            clip_download_concurrency=max(
+                1, _int("CLIP_DOWNLOAD_CONCURRENCY", 2)),
+            clip_process_concurrency=max(
+                0, _int("CLIP_PROCESS_CONCURRENCY", cls._default_process_concurrency())),
+            cleanup_intermediate_on_complete=(
+                os.getenv("CLEANUP_INTERMEDIATE_ON_COMPLETE", "false").lower()
+                in {"1", "true", "yes", "on"}),
         )
         values.validate()
         return values
+
+    @staticmethod
+    def _default_process_concurrency() -> int:
+        """Desktop stays at 1; server allows a small bounded parallel pool."""
+        runtime = os.getenv("GAECLIP_RUNTIME", "server").strip().lower()
+        if runtime == "desktop":
+            return 1
+        return min(2, max(1, (os.cpu_count() or 4) // 2))
 
     @classmethod
     def resolve_best_effort(cls) -> "Settings":

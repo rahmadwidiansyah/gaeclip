@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
+from collections import OrderedDict
 from pathlib import Path
 
 from .errors import ExternalCommandError
@@ -9,6 +12,66 @@ from .url import validate_youtube_url
 
 
 MIN_SECTION_BYTES = 100_000
+STREAM_URL_CACHE_TTL_SECONDS = 180.0
+STREAM_URL_CACHE_MAX_ENTRIES = 32
+
+
+class StreamUrlCache:
+    """Thread-safe TTL + singleflight cache for resolved yt-dlp stream pairs."""
+
+    def __init__(self, ttl_seconds: float = STREAM_URL_CACHE_TTL_SECONDS,
+                 max_entries: int = STREAM_URL_CACHE_MAX_ENTRIES):
+        self.ttl_seconds = ttl_seconds
+        self.max_entries = max(1, max_entries)
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple[str, str, str], tuple[float, tuple[str, str]]] = OrderedDict()
+        self._inflight: dict[tuple[str, str, str], threading.Lock] = {}
+
+    def _flight_lock(self, key: tuple[str, str, str]) -> threading.Lock:
+        with self._lock:
+            lock = self._inflight.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._inflight[key] = lock
+            return lock
+
+    def get_or_resolve(
+        self,
+        key: tuple[str, str, str],
+        resolver,
+    ) -> tuple[str, str]:
+        now = time.monotonic()
+        with self._lock:
+            hit = self._entries.get(key)
+            if hit is not None and (now - hit[0]) <= self.ttl_seconds:
+                self._entries.move_to_end(key)
+                return hit[1]
+        flight_lock = self._flight_lock(key)
+        with flight_lock:
+            now = time.monotonic()
+            with self._lock:
+                hit = self._entries.get(key)
+                if hit is not None and (now - hit[0]) <= self.ttl_seconds:
+                    self._entries.move_to_end(key)
+                    return hit[1]
+            resolved = resolver()
+            with self._lock:
+                self._entries[key] = (time.monotonic(), resolved)
+                self._entries.move_to_end(key)
+                while len(self._entries) > self.max_entries:
+                    self._entries.popitem(last=False)
+            return resolved
+
+    def invalidate(self, key: tuple[str, str, str]) -> None:
+        with self._lock:
+            self._entries.pop(key, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+_STREAM_URL_CACHE = StreamUrlCache()
 
 
 def _ytdlp_base_args() -> list[str]:
@@ -100,6 +163,38 @@ def _direct_stream_url(url: str, format_selector: str, yt_dlp: str = "yt-dlp") -
     )
 
 
+def _resolve_stream_pair(
+    url: str,
+    video_selector: str,
+    yt_dlp: str = "yt-dlp",
+) -> tuple[str, str]:
+    """Resolve (video_url, audio_url) in ONE yt-dlp -g invocation when possible.
+
+    Handles both separate streams (2 URLs -> (v, a)) and muxed streams
+    (1 URL -> (v, v)). Falls back to two separate calls only if the combined
+    selector fails or produces no URLs.
+    """
+    combined_selector = f"{video_selector}+ba/{video_selector}"
+    try:
+        result = run_command([
+            yt_dlp, *_ytdlp_base_args(), "-g", "-f", combined_selector, url,
+        ])
+        urls = [
+            line.strip()
+            for line in result.stdout.splitlines()
+            if line.strip().startswith("http")
+        ]
+        if len(urls) >= 2:
+            return urls[0], urls[1]
+        if len(urls) == 1:
+            return urls[0], urls[0]
+    except ExternalCommandError:
+        pass
+    video_url = _direct_stream_url(url, video_selector, yt_dlp)
+    audio_url = _direct_stream_url(url, "ba", yt_dlp)
+    return video_url, audio_url
+
+
 def _sanitize_error(message: str) -> str:
     """Strip signed stream URLs (sig tokens) from user-facing errors."""
     import re
@@ -114,6 +209,7 @@ def download_video_section(
     end: float,
     name: str,
     yt_dlp: str = "yt-dlp",
+    stream_cache: StreamUrlCache | None = None,
 ) -> Path:
     """Download only [start, end] with guaranteed video+audio streams.
 
@@ -131,18 +227,31 @@ def download_video_section(
     output = output_dir / f"{name}.mp4"
     if output.exists():
         output.unlink()
+    cache = stream_cache if stream_cache is not None else _STREAM_URL_CACHE
     last_error: str = "unknown error"
-    # Try full quality first, then step down. URLs are re-resolved every
-    # attempt because googlevideo links expire quickly (403s).
+    # Try full quality first, then step down. URLs are cached with TTL +
+    # singleflight per (url, selector) and invalidated immediately on error.
     for video_selector in ("bv*[height<=1080]", "bv*[height<=720]", "bv*[height<=480]"):
+        cache_key = (url, video_selector, yt_dlp)
         try:
-            video_url = _direct_stream_url(url, video_selector, yt_dlp)
-            audio_url = _direct_stream_url(url, "ba", yt_dlp)
+            video_url, audio_url = cache.get_or_resolve(
+                cache_key,
+                lambda sel=video_selector: _resolve_stream_pair(url, sel, yt_dlp),
+            )
+            if video_url == audio_url:
+                input_args = [
+                    "-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", video_url,
+                    "-map", "0:v:0", "-map", "0:a:0",
+                ]
+            else:
+                input_args = [
+                    "-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", video_url,
+                    "-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", audio_url,
+                    "-map", "0:v:0", "-map", "1:a:0",
+                ]
             run_command([
                 "ffmpeg", "-y", "-hide_banner", "-v", "warning",
-                "-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", video_url,
-                "-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", audio_url,
-                "-map", "0:v:0", "-map", "1:a:0",
+                *input_args,
                 # Near-transparent intermediate (CRF 16): this file is cut
                 # again + re-encoded at final render, so a lossy CRF 20 here
                 # would stack generation loss twice onto the output.
@@ -156,6 +265,7 @@ def download_video_section(
             verify_clip(output, expected_duration=end - start)
             return output
         except ExternalCommandError as exc:
+            cache.invalidate(cache_key)
             last_error = _sanitize_error(str(exc))
             if output.exists():
                 output.unlink()
@@ -164,7 +274,6 @@ def download_video_section(
         f"download_video_section {name} gagal di semua kualitas, "
         f"kesalahan terakhir: {last_error}"
     )
-    return media
 
 
 def download_audio(url: str, output_dir: Path, yt_dlp: str = "yt-dlp") -> Path:
