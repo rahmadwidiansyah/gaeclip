@@ -76,8 +76,9 @@ class RenderMemoryTests(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("-threads") + 1], "4")
             filter_arg = cmd[cmd.index("-vf") + 1]
             cmdfile = Path(re.search(r"sendcmd=f='([^']+)'", filter_arg).group(1))
-            # 60 s at 10 Hz x 4 axes = 2400 lines, not 12000 at 50 Hz.
-            self.assertLessEqual(len(cmdfile.read_text().splitlines()), 2401)
+            # 60 s at output fps (50 Hz) x 4 axes = 12000 lines; previously
+            # capped at 10 Hz yielding only 2400. The new default matches fps.
+            self.assertLessEqual(len(cmdfile.read_text().splitlines()), 12001)
 
 
 class StorageGuardTests(unittest.TestCase):

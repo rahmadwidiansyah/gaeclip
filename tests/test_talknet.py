@@ -14,6 +14,19 @@ sys.path.insert(0, "tests")
 import numpy as np
 
 
+def _torch_usable() -> bool:
+    """True when the installed torch can actually be imported here.
+
+    CUDA wheels without their system libs raise OSError/ValueError at import;
+    tests that need real inference must skip instead of failing the suite.
+    """
+    try:
+        import torch  # noqa: F401
+        return True
+    except (ImportError, OSError, ValueError):
+        return False
+
+
 def _cfg(**over):
     from gaeclip.talknet.config import TalkNetConfig
 
@@ -127,6 +140,7 @@ class AudioTests(unittest.TestCase):
         self.assertEqual(empty.shape, (0, 13))
 
 
+@unittest.skipUnless(_torch_usable(), "torch runtime unavailable")
 class ModelLifecycleTests(unittest.TestCase):
     @classmethod
     def model_path(cls):
@@ -214,6 +228,7 @@ class DetectorStateTests(unittest.TestCase):
         self.assertEqual(detector.status, "DISABLED")
         self.assertEqual(len(model_mod._REGISTRY), 0)
 
+    @unittest.skipUnless(_torch_usable(), "torch runtime unavailable")
     def test_e_model_missing_status(self):
         from gaeclip.talknet.detector import TalkNetDetector
 
@@ -221,6 +236,7 @@ class DetectorStateTests(unittest.TestCase):
         self.assertFalse(detector.ensure_ready())
         self.assertEqual(detector.status, "MODEL_MISSING")
 
+    @unittest.skipUnless(_torch_usable(), "torch runtime unavailable")
     def test_f_init_failure_status(self):
         from gaeclip.talknet.detector import TalkNetDetector
 
@@ -549,6 +565,7 @@ class BatchingTests(unittest.TestCase):
             _cfg(max_batch_size=0)
 
 
+@unittest.skipUnless(_torch_usable(), "torch runtime unavailable")
 class IntegrationTests(unittest.TestCase):
     def test_n_to_r_five_faces_mock(self):
         # §35 with injected TalkNet verdicts (no model): D wins, overlap

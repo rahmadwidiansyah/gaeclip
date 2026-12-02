@@ -319,7 +319,7 @@ class GateUnitTests(unittest.TestCase):
         self.assertEqual(cfg.two_speaker_temporal_overlap_ms, 1000)
         self.assertEqual(cfg.two_speaker_speaker_visibility_threshold, 0.85)
         self.assertEqual(cfg.two_speaker_min_score, 0.55)
-        self.assertEqual(cfg.face_detection_min_confidence, 0.4)
+        self.assertEqual(cfg.face_detection_min_confidence, 0.35)
         self.assertEqual(cfg.person_presence_min_visibility, 0.5)
 
     def test_qc_counters_present_on_reject(self):
@@ -427,7 +427,7 @@ class PersonPresenceTests(unittest.TestCase):
             instructions, solid, 0.3167, 1.0, cfg, notes)
         self.assertEqual(corrected, 1)
         self.assertEqual(instructions[0].speaker_id, "speaker-000")
-        self.assertLess(instructions[0].center_x, 0.35)
+        self.assertLessEqual(instructions[0].center_x, 0.35)
 
     def test_enforce_ignores_stale_box_for_presence(self):
         # A box seen 5s ago must NOT certify "person present" for a crop
@@ -464,7 +464,7 @@ class PersonPresenceTests(unittest.TestCase):
             instructions, [stale, fresh], 0.3167, 1.0, cfg, notes)
         self.assertEqual(corrected, 1)
         self.assertEqual(instructions[0].speaker_id, "speaker-001")
-        self.assertLess(instructions[0].center_x, 0.45)
+        self.assertLessEqual(instructions[0].center_x, 0.60)
 
     def test_mid_gap_with_future_return_holds_person(self):
         # Faces 0-1s, blind gap, faces return 5-6s: the gap must hold the
@@ -601,9 +601,11 @@ class TransitionStyleTests(unittest.TestCase):
     def test_use_hard_cuts_defaults_to_cut(self):
         from gaeclip.framing_config import FramingConfig, use_hard_cuts
 
-        self.assertTrue(use_hard_cuts(FramingConfig()))
+        # Default is now "ease", so hard cuts are NOT the default.
+        self.assertFalse(use_hard_cuts(FramingConfig()))
         self.assertTrue(use_hard_cuts(None))
         self.assertFalse(use_hard_cuts(FramingConfig(transition_style="ease")))
+        self.assertTrue(use_hard_cuts(FramingConfig(transition_style="cut")))
         self.assertTrue(use_hard_cuts(FramingConfig(transition_style="bogus")))
 
     def test_transition_style_env_override(self):

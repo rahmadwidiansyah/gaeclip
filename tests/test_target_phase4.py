@@ -261,7 +261,7 @@ class AnchorTests(unittest.TestCase):
         self.assertEqual(cfg.face_quality_weight, 0.1)
         self.assertEqual(cfg.target_crop_error_threshold, 0.12)
         self.assertTrue(cfg.center_gap_protection)
-        self.assertEqual(cfg.switch_transition_ms, 400)
+        self.assertEqual(cfg.switch_transition_ms, 600)
         self.assertEqual(cfg.switch_transition_steps, 8)
         self.assertEqual(cfg.easing_ms, 400)
         self.assertEqual(cfg.scene_cut_threshold, 0.25)

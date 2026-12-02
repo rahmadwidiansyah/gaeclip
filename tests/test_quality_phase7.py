@@ -227,11 +227,16 @@ class ConfigDefaultsTests(unittest.TestCase):
         cfg = FramingConfig()
         self.assertEqual(cfg.analysis_fps, 12.0)
         self.assertEqual((cfg.analysis_fps_min, cfg.analysis_fps_max), (6.0, 15.0))
-        self.assertEqual((cfg.framing_deadzone_x, cfg.framing_deadzone_y), (0.04, 0.06))
+        self.assertEqual((cfg.framing_deadzone_x, cfg.framing_deadzone_y), (0.02, 0.03))
         self.assertEqual((cfg.max_crop_velocity, cfg.max_crop_acceleration), (0.6, 3.0))
         self.assertEqual(cfg.min_scale_change, 0.01)
-        self.assertEqual(cfg.switch_transition_ms, 400)
+        self.assertEqual(cfg.switch_transition_ms, 600)
         self.assertEqual(cfg.jump_threshold, 0.15)
+        self.assertEqual(cfg.transition_style, "ease")
+        self.assertEqual(cfg.kalman_velocity_decay, 0.85)
+        self.assertEqual(cfg.kalman_measurement_noise, 5e-2)
+        self.assertEqual(cfg.speaker_activation_threshold, 0.24)
+        self.assertEqual(cfg.face_detection_min_confidence, 0.35)
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),

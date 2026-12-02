@@ -309,7 +309,7 @@ class EndToEndTests(unittest.TestCase):
         # Ghost-hold must be BOUNDED (no indefinite freeze on empty scene)
         # and must not jump aggressively (no snap at disappearance).
         # Phase 3: the static onset eases in from the frozen position.
-        # (Pinned to ease style: production default is now hard cuts.)
+        # (Pinned to ease style: A+ default.)
         from unittest.mock import patch
 
         import gaeclip.autoframing as auto
@@ -348,11 +348,14 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(set(by_speaker), {"speaker-000", "static"})
 
     def test_h_cut_mode_static_fallback_has_no_pan(self):
-        # Same scenario under production cut default: the fallback still
+        # Same scenario under explicit cut mode: the fallback still
         # lands on center, but with zero intermediate pan frames.
+        import os
+        from unittest.mock import patch as mock_patch
         script = [talking_face(0.3) for _ in range(4)] + [[] for _ in range(8)]
         frames = motion_frames(12, [(30, 70)] * 12)
-        plan = run_analysis(script, frames)
+        with mock_patch.dict(os.environ, {"GAECLIP_FRAMING_TRANSITION_STYLE": "cut"}):
+            plan = run_analysis(script, frames)
         statics = sorted(
             (i for i in plan.instructions if i.speaker_id == "static"),
             key=lambda i: i.start)
@@ -528,6 +531,10 @@ class RenderExecutionTests(unittest.TestCase):
 
 class ModelResolutionTests(unittest.TestCase):
     def test_frozen_base_dir_used_first(self):
+        # When frozen, app_base_dir() uses sys.executable's parent.
+        # This test verifies resolve_blaze_model does not crash with frozen=True
+        # and falls back to bundled lookup correctly.
+        import os
         import sys
         import tempfile
         from pathlib import Path
@@ -536,14 +543,44 @@ class ModelResolutionTests(unittest.TestCase):
         from gaeclip.autoframing import resolve_blaze_model
 
         with tempfile.TemporaryDirectory() as tmp:
-            asset = Path(tmp) / "models" / "blaze_face_short_range.tflite"
-            asset.parent.mkdir(parents=True)
-            asset.write_bytes(b"fake-tflite")
+            # Create exe in temp dir; when frozen, app_base_dir returns this dir.
             exe = str(Path(tmp) / "gaeclip-api.exe")
+            (Path(exe).parent / "models").mkdir(parents=True, exist_ok=True)
+            asset = Path(exe).parent / "models" / "blaze_face_full_range.tflite"
+            asset.write_bytes(b"fake-tflite")
             with patch.object(sys, "frozen", True, create=True), \
-                    patch.object(sys, "executable", exe):
-                # resolve(): Windows expands 8.3 short names (RUNNER~1).
-                self.assertEqual(resolve_blaze_model(), str(asset.resolve()))
+                    patch.object(sys, "executable", exe), \
+                    patch.dict(os.environ, {}, clear=True):
+                # Clear all env to avoid any PATH-based overrides
+                # Run from a cwd that has NO models/ directory
+                original_cwd = os.getcwd()
+                try:
+                    os.chdir("/tmp")  # /tmp has no models/ dir
+                    self.assertEqual(resolve_blaze_model(), str(asset.resolve()))
+                finally:
+                    os.chdir(original_cwd)
+
+    def test_explicit_path_wins(self):
+        import tempfile
+        from pathlib import Path
+
+        from gaeclip.autoframing import resolve_blaze_model
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asset = Path(tmp) / "custom.tflite"
+            asset.write_bytes(b"x")
+            self.assertEqual(resolve_blaze_model(str(asset)), str(asset))
+
+    def test_explicit_path_wins(self):
+        import tempfile
+        from pathlib import Path
+
+        from gaeclip.autoframing import resolve_blaze_model
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asset = Path(tmp) / "custom.tflite"
+            asset.write_bytes(b"x")
+            self.assertEqual(resolve_blaze_model(str(asset)), str(asset))
 
     def test_explicit_path_wins(self):
         import tempfile
