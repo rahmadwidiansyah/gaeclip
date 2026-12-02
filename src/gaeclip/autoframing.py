@@ -27,6 +27,8 @@ from __future__ import annotations
 import logging
 import math
 import subprocess
+import threading
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
@@ -60,6 +62,8 @@ SPEAKER_SWITCH_THRESHOLD = 0.33   # min score for switching to new speaker
 SCORE_SMOOTHING_ALPHA = 0.35      # EMA alpha for score smoothing (per speaker)
 
 BLAZE_MODEL_CANDIDATES = (
+    "/app/models/blaze_face_full_range.tflite",
+    "models/blaze_face_full_range.tflite",
     "/app/models/blaze_face_short_range.tflite",
     "models/blaze_face_short_range.tflite",
 )
@@ -71,12 +75,21 @@ def resolve_blaze_model(explicit: str | None = None) -> str:
 
     from .storage import app_base_dir
 
-    bundled = app_base_dir() / "models" / "blaze_face_short_range.tflite"
-    candidates = ([explicit] if explicit else []) + [str(bundled)] + list(BLAZE_MODEL_CANDIDATES)
-    for candidate in candidates:
-        if candidate and Path(candidate).is_file():
-            return str(candidate)
-    from .errors import ExternalCommandError
+    # Explicit path always wins (caller-provided model overrides everything).
+    if explicit:
+        p = Path(explicit)
+        if p.is_file():
+            return str(p.resolve())
+        raise ExternalCommandError(f"Explicit model not found: {explicit}")
+    # Prefer full-range; fall back to short-range; then bundled locations.
+    for name in ("blaze_face_full_range.tflite", "blaze_face_short_range.tflite"):
+        rel = Path("models") / name
+        if rel.is_file():
+            return str(rel.resolve())
+        bundled = app_base_dir() / "models" / name
+        if bundled.is_file():
+            return str(bundled)
+    candidates = list(BLAZE_MODEL_CANDIDATES)
     raise ExternalCommandError(
         "BlazeFace model not found; expected one of: " + ", ".join(candidates)
     )
@@ -551,16 +564,17 @@ def lip_score_from_motion(ratio: float) -> float:
 
 
 class BlazeFaceDetector:
-    """Thin wrapper reusing the tasks-API MediaPipeFaceDetector adapter."""
+    """Thin wrapper reusing the thread-local stateless MediaPipeFaceDetector."""
 
     def __init__(self, model_path: str | None = None, max_faces: int = MAX_FACES,
                  min_confidence: float = 0.4):
-        from .vision_adapters import MediaPipeFaceDetector
+        from .vision_adapters import get_thread_local_mediapipe_detector
 
-        self._detector = MediaPipeFaceDetector(
+        self._detector = get_thread_local_mediapipe_detector(
             model_path=resolve_blaze_model(model_path),
             min_detection_confidence=min_confidence)
         self._max_faces = max_faces
+        self._owns_detector = False
 
     def detect(self, frame, timestamp: float = 0.0):
         """Return [(bbox_xyxy_normalized, confidence)] sorted by confidence."""
@@ -575,6 +589,8 @@ class BlazeFaceDetector:
         return boxes[: self._max_faces]
 
     def close(self) -> None:
+        if not getattr(self, "_owns_detector", True):
+            return
         try:
             self._detector._detector.close()
         except Exception:
@@ -602,6 +618,29 @@ class FramingPlan:
     evidence_log: list = field(default_factory=list)  # per-window evidence rows
     # Phase 4.2 decision metrics (latency/false-switch/miss/composition).
     metrics: dict = field(default_factory=dict)
+
+
+def _series_stamps(series: list[tuple[float, float]]) -> list[float]:
+    return [stamp for stamp, _ in series]
+
+
+def _continuity_from_sorted(box_stamps: list[float], timestamp: float,
+                            expected_step: float = 0.5) -> float:
+    """Bisect-based equivalent of ``continuity_from_boxes`` for sorted stamps.
+
+    Kept byte-for-byte equivalent in results; ``continuity_from_boxes`` stays
+    as the reference implementation for tests and unsorted callers.
+    """
+    past_idx = bisect_right(box_stamps, timestamp + 1e-6)
+    if past_idx <= 0:
+        return 0.0
+    maturity = min(1.0, past_idx / 6.0)
+    last = box_stamps[past_idx - 1]
+    if timestamp - last <= expected_step + 1e-6:
+        return maturity
+    gap = timestamp - last
+    lost_steps = max(1, int(round(gap / expected_step)))
+    return maturity * (0.5 ** lost_steps)
 
 
 def _observations_from_tracks(
@@ -639,10 +678,9 @@ def _observations_from_tracks(
     (bounded: one row per track per window).
     """
     from .speaker_score import (associated_audio_score, av_correlation,
-                                continuity_from_boxes, damp_by_head_motion,
-                                face_quality_score, fuse_mouth_motion,
-                                head_motion_score, spatial_prior_for,
-                                window_median)
+                                damp_by_head_motion, face_quality_score,
+                                fuse_mouth_motion, head_motion_score,
+                                spatial_prior_for, window_median)
     from .visual import BoundingBox, FaceObservation
 
     if weights is None:
@@ -655,6 +693,16 @@ def _observations_from_tracks(
     head_by_track = head_by_track or {}
     vad_series = [(index * vad_window_sec, value)
                   for index, value in enumerate(active)]
+    # Hoisted indexes: the window loop below runs O(windows * tracks) and the
+    # old form rescanned every lip/head/box sample per window (O(N^2)).
+    box_stamps = {id(track): _series_stamps(track.boxes) for track in tracks}
+    lip_stamps = {speaker: _series_stamps(series)
+                  for speaker, series in lip_by_track.items()}
+    head_stamps = {speaker: _series_stamps(series)
+                   for speaker, series in head_by_track.items()}
+    vad_stamps = _series_stamps(vad_series)
+    vad_last = vad_series[-1][0] if vad_series else 0.0
+    av_window_s = av_window_ms / 1000.0
     # Per-track head baseline: median of the whole (bounded, in-RAM)
     # series — relative excess is exposure/compression invariant.
     head_baseline: dict[str, float] = {}
@@ -671,24 +719,31 @@ def _observations_from_tracks(
             # Skip tracks with no detection inside this window: box_at()
             # returns stale boxes, which would fabricate tied observations
             # for speakers that already left the frame.
-            if not any(time <= stamp < window_end for stamp, _ in track.boxes):
+            stamps = box_stamps.get(id(track), ())
+            first = bisect_left(stamps, time)
+            last = bisect_left(stamps, window_end)
+            if first >= last:
                 continue
             box = track.box_at(time + (window_end - time) / 2)
             if box is None:
                 continue
-            full_lip = [(stamp, score)
-                        for stamp, score in lip_by_track.get(track.speaker_id, [])
-                        if stamp <= window_end + 1e-9]
+            lip_series = lip_by_track.get(track.speaker_id, [])
+            lip_end_idx = bisect_right(
+                lip_stamps.get(track.speaker_id, ()), window_end + 1e-9)
             short_ms, med_ms, long_ms = mouth_windows
-            mouth_short = window_median(full_lip, window_end, short_ms)
-            mouth_med = window_median(full_lip, window_end, med_ms)
-            mouth_long = window_median(full_lip, window_end, long_ms)
+            mouth_short = window_median(lip_series, window_end, short_ms,
+                                        end=lip_end_idx)
+            mouth_med = window_median(lip_series, window_end, med_ms,
+                                      end=lip_end_idx)
+            mouth_long = window_median(lip_series, window_end, long_ms,
+                                       end=lip_end_idx)
             mouth_fused = fuse_mouth_motion(
                 mouth_short, mouth_med, mouth_long, *mouth_weights)
-            full_head = [(stamp, value)
-                         for stamp, value in head_by_track.get(track.speaker_id, [])
-                         if stamp <= window_end + 1e-9]
-            head_now = window_median(full_head, window_end, med_ms)
+            head_series = head_by_track.get(track.speaker_id, [])
+            head_end_idx = bisect_right(
+                head_stamps.get(track.speaker_id, ()), window_end + 1e-9)
+            head_now = window_median(head_series, window_end, med_ms,
+                                     end=head_end_idx)
             head_now = head_now if head_now is not None else 0.0
             excess = head_motion_score(
                 head_now, head_baseline.get(track.speaker_id, 0.0))
@@ -696,7 +751,17 @@ def _observations_from_tracks(
                 mouth_fused, excess, head_damp_strength)
             vad_frac = get_audio_speaking_score(energy, active, time, window_end,
                                                 window_sec=vad_window_sec)
-            av_corr = av_correlation(full_lip, vad_series,
+            # av_correlation only reads the trailing window, so pass just
+            # that tail instead of re-filtering the whole series per window.
+            # ``lip_end_idx`` preserves the original "lip samples up to this
+            # window only" truncation, so the correlation window is identical.
+            lip_upto = lip_series[lip_end_idx - 1][0] if lip_end_idx else 0.0
+            av_now = max(lip_upto, vad_last)
+            av_cutoff = av_now - av_window_s - 1e-9
+            lip_start = bisect_left(lip_stamps.get(track.speaker_id, ()), av_cutoff)
+            vad_start = bisect_left(vad_stamps, av_cutoff)
+            av_corr = av_correlation(lip_series[lip_start:lip_end_idx],
+                                     vad_series[vad_start:],
                                      window_ms=av_window_ms,
                                      min_samples=av_min_samples)
             audio = associated_audio_score(vad_frac, av_corr, av_neutral_floor)
@@ -706,8 +771,8 @@ def _observations_from_tracks(
             # still follows via decide_framing (presence, not speech).
             if mouth_fused < 0.1 and av_corr <= 0.55:
                 audio = min(audio, 0.45)
-            continuity = continuity_from_boxes(
-                [stamp for stamp, _ in track.boxes],
+            continuity = _continuity_from_sorted(
+                box_stamps.get(id(track), ()),
                 (time + window_end) / 2, expected_step=step)
             x1, y1, x2, y2 = box
             spatial = spatial_prior_for((x1 + x2) / 2, (y1 + y2) / 2,
@@ -1731,19 +1796,30 @@ def _enforce_person_presence(instructions: list, solid,
         if found is None:
             continue
         tid, box = found
-        cx, cy = compute_target_anchor(
+        cx_new, cy_new = compute_target_anchor(
             box, headroom_factor=cfg.headroom_factor,
             crop_height=crop_height)
-        cx = min(1 - cfg.safe_margin - crop_width / 2,
-                 max(cfg.safe_margin + crop_width / 2, cx))
-        cy = min(1 - crop_height / 2, max(crop_height / 2, cy))
+        cx_new = min(1 - cfg.safe_margin - crop_width / 2,
+                  max(cfg.safe_margin + crop_width / 2, cx_new))
+        cy_new = min(1 - crop_height / 2, max(crop_height / 2, cy_new))
+        # Clamp correction displacement to avoid teleport-jumps. A correction
+        # farther than 0.15 normalized units would be jarring; prefer leaving
+        # the existing (possibly stale) position over a hard cut.
+        max_correction = 0.15
+        dx = cx_new - instruction.center_x
+        dy = cy_new - instruction.center_y
+        dist = (dx * dx + dy * dy) ** 0.5
+        if dist > max_correction:
+            scale = max_correction / dist
+            cx_new = instruction.center_x + dx * scale
+            cy_new = instruction.center_y + dy * scale
         logger.warning(
             "[PERSON_FREE_CORRECTED] %.1f-%.1fs from=%s to=%s cx=%.3f->%.3f",
             instruction.start, instruction.end, instruction.speaker_id,
-            tid, instruction.center_x, cx)
+            tid, instruction.center_x, round(cx_new, 3))
         instruction.speaker_id = tid
-        instruction.center_x = cx
-        instruction.center_y = cy
+        instruction.center_x = cx_new
+        instruction.center_y = cy_new
         guard_notes.append(
             f"[{instruction.start:.1f}-{instruction.end:.1f}] "
             f"person-free crop recentered on {tid}")
@@ -1778,6 +1854,13 @@ def _talknet_escalate_windows(observations, tracks_by_id, video_path,
     by_window: dict[float, list] = {}
     for obs in observations:
         by_window.setdefault(round(obs.timestamp, 3), []).append(obs)
+    # Index evidence rows once instead of scanning the whole list for every
+    # observation (was O(observations * rows)).
+    evidence_index: dict[tuple[object, float], dict] = {}
+    for row in evidence_rows:
+        key = (row.get("track_id"),
+               round(float(row.get("timestamp", -1)), 6))
+        evidence_index.setdefault(key, row)
     load_ok: bool | None = None
     for index, stamp in enumerate(sorted(by_window)):
         if index % stride:
@@ -1842,11 +1925,10 @@ def _talknet_escalate_windows(observations, tracks_by_id, video_path,
                 obs.talknet_score = max(0.0, min(1.0, float(hit.score)))
             except (TypeError, ValueError):
                 continue
-            for row in evidence_rows:
-                if (row.get("track_id") == obs.speaker_id
-                        and abs(row.get("timestamp", -1) - obs.timestamp) < 1e-6):
-                    row["talknet_score"] = obs.talknet_score
-                    break
+            row = evidence_index.get(
+                (obs.speaker_id, round(float(obs.timestamp), 6)))
+            if row is not None:
+                row["talknet_score"] = obs.talknet_score
     if summary["escalated"]:
         detector.metrics["trigger_count"] += summary["escalated"]
         logger.info("[TALKNET_TRIGGER] windows=%d reasons=%s",
@@ -1938,6 +2020,35 @@ def analyze_section(video_path: str, duration: float,
         cfg.switch_transition_ms,
     )
 
+    audio_result: dict = {}
+    audio_error: dict = {}
+
+    def _load_audio() -> None:
+        try:
+            audio_pcm = extract_audio_mono(video_path)
+            energy_values, active_values = vad_energy_curve(
+                audio_pcm, method=cfg.vad_method,
+                noise_percentile=cfg.vad_noise_percentile,
+                noise_ratio=cfg.vad_noise_ratio,
+            )
+            active_values = smooth_vad_mask(
+                active_values, window_sec=cfg.vad_window_sec,
+                hangover_ms=cfg.vad_hangover_ms,
+                min_speech_ms=cfg.vad_min_speech_ms,
+            )
+            audio_result["audio"] = audio_pcm
+            audio_result["energy"] = energy_values
+            audio_result["active"] = active_values
+        except BaseException as exc:  # re-raised on the main thread
+            audio_error["exc"] = exc
+
+    # Decode audio concurrently with the video frame stream: the two ffmpeg
+    # processes are independent, so the slower analysis loop hides the VAD
+    # extraction cost instead of serializing after it.
+    audio_thread = threading.Thread(target=_load_audio, name="framing-audio",
+                                    daemon=True)
+    audio_thread.start()
+
     if frame_source is None:
         feed = iter_analysis_frames(video_path, fps=fps,
                                     max_width=analysis_width)
@@ -1945,18 +2056,6 @@ def analyze_section(video_path: str, duration: float,
     else:
         feed = iter(frame_source)
         live_stream = False
-
-    audio = extract_audio_mono(video_path)
-    energy, active = vad_energy_curve(
-        audio, method=cfg.vad_method,
-        noise_percentile=cfg.vad_noise_percentile,
-        noise_ratio=cfg.vad_noise_ratio,
-    )
-    active = smooth_vad_mask(
-        active, window_sec=cfg.vad_window_sec,
-        hangover_ms=cfg.vad_hangover_ms,
-        min_speech_ms=cfg.vad_min_speech_ms,
-    )
 
     detector = BlazeFaceDetector(
         max_faces=cfg.max_faces,
@@ -2050,6 +2149,13 @@ def analyze_section(video_path: str, duration: float,
         detector.close()
     if not produced_any:
         raise ExternalCommandError(f"No decodable frames in {video_path}")
+
+    audio_thread.join()
+    if audio_error:
+        raise audio_error["exc"]
+    audio = audio_result["audio"]
+    energy = audio_result["energy"]
+    active = audio_result["active"]
 
     lip_by_track: dict[str, list[tuple[float, float]]] = {
         speaker: [(stamp, lip_score_from_motion(ratio))
@@ -2289,6 +2395,10 @@ def analyze_section(video_path: str, duration: float,
         track_b = next((t for t in solid if t.speaker_id == id_b), None)
         pair_label = f"{id_a}+{id_b}"
         step = cfg.trajectory_sample_sec
+        tracked_box_stamps = {
+            id(track): _series_stamps(track.boxes)
+            for track in (track_a, track_b) if track is not None
+        }
         samples = []
         sample_scenes = []
         pair_valid_steps = 0
@@ -2310,10 +2420,10 @@ def analyze_section(video_path: str, duration: float,
             for tid, track in ((id_a, track_a), (id_b, track_b)):
                 if track is None:
                     continue
-                hits = [(stamp, box) for stamp, box in track.boxes
-                        if time - step - 1e-6 <= stamp <= time + 1e-6]
-                if hits:
-                    fresh[tid] = hits[-1][1]
+                stamps = tracked_box_stamps.get(id(track), ())
+                idx = bisect_right(stamps, time + 1e-6) - 1
+                if idx >= 0 and stamps[idx] >= time - step - 1e-6:
+                    fresh[tid] = track.boxes[idx][1]
             pair_total_steps += 1
             speaker_label = pair_label
             if id_a in fresh and id_b in fresh:
@@ -2470,6 +2580,8 @@ def analyze_section(video_path: str, duration: float,
             assoc_spatial_weight=cfg.spatial_continuity_weight,
         )
         step = cfg.trajectory_sample_sec
+        solid_box_stamps = {id(track): _series_stamps(track.boxes)
+                            for track in solid}
         samples: list[tuple[float, str, float, float]] = []
         sample_scenes: list[int] = []
         ease_marks: set[float] = set()
@@ -2490,11 +2602,11 @@ def analyze_section(video_path: str, duration: float,
             # frozen occlusion holds keep a valid composition.
             present: dict = {}
             for candidate in solid:
-                fresh = [(stamp, box) for stamp, box in candidate.boxes
-                         if time - step - 1e-6 <= stamp <= time + 1e-6]
-                if not fresh:
+                stamps = solid_box_stamps.get(id(candidate), ())
+                idx = bisect_right(stamps, time + 1e-6) - 1
+                if idx < 0 or stamps[idx] < time - step - 1e-6:
                     continue
-                _, box = fresh[-1]
+                box = candidate.boxes[idx][1]
                 face_height = max(1e-6, box[3] - box[1])
                 cx, cy = compute_target_anchor(
                     box, headroom_factor=cfg.headroom_factor,

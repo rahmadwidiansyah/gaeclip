@@ -56,9 +56,9 @@ class TalkNetDetector:
             return True
         try:
             import torch  # noqa: F401
-        except ImportError:
+        except (ImportError, OSError, ValueError) as exc:
             self.status, self.status_detail = "NOT_INSTALLED", "torch_missing"
-            logger.info("[TALKNET_FALLBACK] reason=torch_not_installed")
+            logger.info("[TALKNET_FALLBACK] reason=torch_not_installed detail=%s", exc)
             return False
         path = resolve_model_path(self.config.model_path)
         if path is None:
@@ -292,10 +292,24 @@ class TalkNetDetector:
             for index in range(0, len(batch_items), self.config.max_batch_size):
                 chunk = batch_items[index:index + self.config.max_batch_size]
                 result.batch_size = max(result.batch_size, len(chunk))
-                visual = torch.stack(
-                    [torch.from_numpy(item[1]) for item in chunk])
-                audio_b = torch.stack(
-                    [torch.from_numpy(item[2]) for item in chunk])
+                # Variable-length padding: each track may have a different
+                # number of visible-face frames; stack requires equal shapes.
+                import numpy as np_
+                visual_list = [torch.from_numpy(item[1]) for item in chunk]
+                audio_list = [torch.from_numpy(item[2]) for item in chunk]
+                v_max = max(v.shape[0] for v in visual_list)
+                a_max = max(a.shape[0] for a in audio_list)
+                visual_padded = []
+                audio_padded = []
+                for v, a in zip(visual_list, audio_list):
+                    vt = v.new_zeros((v_max,) + v.shape[1:])
+                    vt[:v.shape[0]] = v
+                    visual_padded.append(vt)
+                    at = a.new_zeros((a_max,) + a.shape[1:])
+                    at[:a.shape[0]] = a
+                    audio_padded.append(at)
+                visual = torch.stack(visual_padded)
+                audio_b = torch.stack(audio_padded)
                 started = time.perf_counter()
                 try:
                     with torch.inference_mode():

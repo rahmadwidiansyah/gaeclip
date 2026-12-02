@@ -1,12 +1,66 @@
 from __future__ import annotations
 
 import math
+import os
 import subprocess
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 from .errors import ExternalCommandError
 from .visual import CropInstruction
+
+
+_PROBE_CACHE_LOCK = threading.Lock()
+_PROBE_CACHE: OrderedDict[tuple[str, str, int, int], Any] = OrderedDict()
+_PROBE_CACHE_MAX = 128
+
+
+def _probe_cache_key(kind: str, path: Path) -> tuple[str, str, int, int] | None:
+    try:
+        resolved = path.resolve()
+        st = resolved.stat()
+        return (kind, str(resolved), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _probe_cache_get(key: tuple[str, str, int, int] | None) -> Any:
+    if key is None:
+        return None
+    with _PROBE_CACHE_LOCK:
+        value = _PROBE_CACHE.get(key)
+        if value is not None:
+            _PROBE_CACHE.move_to_end(key)
+        return value
+
+
+def _probe_cache_put(key: tuple[str, str, int, int] | None, value: Any) -> None:
+    if key is None:
+        return
+    with _PROBE_CACHE_LOCK:
+        _PROBE_CACHE[key] = value
+        _PROBE_CACHE.move_to_end(key)
+        while len(_PROBE_CACHE) > _PROBE_CACHE_MAX:
+            _PROBE_CACHE.popitem(last=False)
+
+
+def clear_probe_cache() -> None:
+    with _PROBE_CACHE_LOCK:
+        _PROBE_CACHE.clear()
+
+
+def resolve_ffmpeg_threads(concurrency: int = 1) -> tuple[int, int]:
+    """Compute bounded (filter_threads, encode_threads) per ffmpeg process so
+    parallel clip renders do not oversubscribe CPU cores."""
+    conc = max(1, int(concurrency or 1))
+    if conc == 1:
+        return 2, 4
+    cpus = os.cpu_count() or 4
+    encode_threads = max(1, min(4, cpus // conc))
+    filter_threads = max(1, min(2, encode_threads))
+    return filter_threads, encode_threads
 
 
 def subtitle_font_size(width: int = 1080, height: int = 1920) -> int:
@@ -137,6 +191,10 @@ def probe_fps(path: Path) -> tuple[float | None, float | None, bool]:
     Separate from probe() so its flat-dict contract stays untouched.
     VFR is declared when the two rates disagree by more than 1%.
     """
+    cache_key = _probe_cache_key("probe_fps", Path(path))
+    cached = _probe_cache_get(cache_key)
+    if cached is not None:
+        return cached
     try:
         result = run_command([
             "ffprobe", "-v", "error", "-select_streams", "v:0",
@@ -168,7 +226,9 @@ def probe_fps(path: Path) -> tuple[float | None, float | None, bool]:
         r_frame is not None and avg_frame is not None
         and abs(r_frame - avg_frame) / max(avg_frame, 1e-9) > 0.01
     )
-    return r_frame, avg_frame, vfr
+    out = (r_frame, avg_frame, vfr)
+    _probe_cache_put(cache_key, out)
+    return out
 
 
 def resolve_output_fps(path: Path, mode: str = "source",
@@ -220,6 +280,7 @@ def render_static_vertical(
     crf: int | None = None,
     fps: float | None = None,
     branding: Any | None = None,
+    ffmpeg_threads: tuple[int, int] | None = None,
 ) -> Path:
     """Static center-crop render. ``preset=None`` keeps the production
     default; ``GAECLIP_RENDER_PROFILE=dev`` selects the fast dev preset.
@@ -282,8 +343,9 @@ def render_static_vertical(
         cmd += ["-filter_complex", vf, "-map", "[vout]", "-map", "0:a?"]
     else:
         cmd += ["-vf", vf]
+    f_threads, e_threads = ffmpeg_threads if ffmpeg_threads is not None else (2, 4)
     run_command(cmd + [
-        "-filter_threads", "2", "-threads", "4",
+        "-filter_threads", str(f_threads), "-threads", str(e_threads),
         "-c:v", "libx264",
         "-preset", preset, "-crf", str(crf),
         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", AUDIO_BITRATE,
@@ -399,6 +461,7 @@ def render_dynamic_vertical(
     crf: int | None = None,
     fps: float | None = None,
     branding: Any | None = None,
+    ffmpeg_threads: tuple[int, int] | None = None,
 ) -> Path:
     """Dynamic trim/concat render. ``preset=None`` keeps the production
     default; ``GAECLIP_RENDER_PROFILE=dev`` selects the fast dev preset.
@@ -487,8 +550,9 @@ def render_dynamic_vertical(
         if plan_needs_avatar_input(branding):
             assert branding.avatar_path is not None
             cmd += ["-loop", "1", "-framerate", str(fps), "-i", str(branding.avatar_path)]
+    f_threads, e_threads = ffmpeg_threads if ffmpeg_threads is not None else (2, 4)
     run_command(cmd + [
-        "-filter_threads", "2", "-threads", "4",
+        "-filter_threads", str(f_threads), "-threads", str(e_threads),
         "-filter_complex", ";".join(filters),
         "-map", "[vout]", "-map", "[aout]",
         "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
@@ -586,6 +650,7 @@ def render_trajectory_vertical(
     cmdfile: Path | None = None,
     branding: Any | None = None,
     cmd_fps: float | None = None,
+    ffmpeg_threads: tuple[int, int] | None = None,
 ) -> Path:
     """Single-pass smooth crop render. ``keyframes`` are normalized
     (t, cx, cy, w, h, scene); they are sampled at every OUTPUT frame
@@ -617,10 +682,9 @@ def render_trajectory_vertical(
     span_end = duration if duration is not None else keyframes[-1][0]
     span_start = keyframes[0][0]
     span = max(0.1, span_end - span_start)
-    # Crop commands at 10 Hz are enough for speaker-follow (segments switch
-    # on ~0.5 s boundaries) and cut the sendcmd graph from ~24k commands at
-    # 50 fps to ~5k, which was a measurable memory/queue cost on long clips.
-    command_rate = min(fps, max(1.0, cmd_fps if cmd_fps else 10.0))
+    # Crop commands at output-fps cadence (capped at 30 Hz) gives smooth
+    # per-frame interpolation so 25/30fps renders have no 10 Hz stepping.
+    command_rate = min(fps, max(1.0, cmd_fps if cmd_fps else fps))
     sampled = sample_keyframes(keyframes, command_rate, span, src_w, src_h)
     # Rebase command timestamps to the section (keyframes are section-relative).
     t0, x0, y0, w0, h0 = sampled[0]
@@ -666,8 +730,9 @@ def render_trajectory_vertical(
         cmd += ["-map", "[vout]", "-map", "0:a?"]
     else:
         cmd += ["-map", "0:v:0", "-map", "0:a?"]
+    f_threads, e_threads = ffmpeg_threads if ffmpeg_threads is not None else (2, 4)
     run_command(cmd + [
-        "-filter_threads", "2", "-threads", "4",
+        "-filter_threads", str(f_threads), "-threads", str(e_threads),
         "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", AUDIO_BITRATE,
         "-movflags", "+faststart",
@@ -723,14 +788,20 @@ def render_debug_overlay(
 
 
 def probe(path: Path) -> dict[str, str]:
+    cache_key = _probe_cache_key("probe", Path(path))
+    cached = _probe_cache_get(cache_key)
+    if cached is not None:
+        return dict(cached)
     result = run_command([
         "ffprobe", "-v", "error", "-show_entries",
         "format=duration:stream=codec_type,codec_name,width,height",
         "-of", "default=noprint_wrappers=1", str(path),
     ])
-    return dict(
+    info = dict(
         line.split("=", 1) for line in result.stdout.splitlines() if "=" in line
     )
+    _probe_cache_put(cache_key, info)
+    return dict(info)
 
 
 def verify_clip(

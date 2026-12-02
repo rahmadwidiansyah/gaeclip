@@ -20,6 +20,9 @@ does not contain secrets.
 | `MIN_CLIP_DURATION_SECONDS` | integer | `30` | api/worker | no |
 | `MAX_CLIP_DURATION_SECONDS` | integer | `60` | api/worker | no |
 | `CLIP_BUFFER_SECONDS` | float | `1.5` | worker | no |
+| `CLIP_DOWNLOAD_CONCURRENCY` | integer | `2` | worker | no |
+| `CLIP_PROCESS_CONCURRENCY` | integer (`0` = auto: desktop 1, server `min(2, cpu//2)`) | `0` | worker | no |
+| `CLEANUP_INTERMEDIATE_ON_COMPLETE` | boolean | `false` | worker | no |
 | `MAX_TRANSCRIPT_CHARS` | integer | `400000` | worker | no |
 | `MAX_ARTIFACT_BYTES` | integer | `524288000` | worker | no |
 | `MAX_JOB_SECONDS` | integer | `3600` | worker | no |

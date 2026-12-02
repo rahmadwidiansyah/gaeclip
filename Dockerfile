@@ -32,7 +32,7 @@ WORKDIR /app
 # Python backend (API + Celery worker + ML stack).
 COPY pyproject.toml README.md ./
 COPY src ./src
-COPY models/blaze_face_short_range.tflite models/yolo26n-face.pt models/pretrain_TalkSet.model ./models/
+COPY models/blaze_face_short_range.tflite models/blaze_face_full_range.tflite models/yolo26n-face.pt models/pretrain_TalkSet.model ./models/
 RUN pip install --no-cache-dir -e ".[api,llm,transcription,framing]" \
   && pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
 # Next.js standalone server (cwd at runtime: /app/frontend).

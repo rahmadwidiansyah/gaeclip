@@ -75,8 +75,8 @@ def detect_inference_device() -> InferenceDevice:
     """Auto-detect the best usable inference device (never raises)."""
     try:
         import torch
-    except ImportError:
-        logger.info("[TALKNET_DEVICE] device=cpu reason=torch_not_installed")
+    except (ImportError, OSError, ValueError) as exc:
+        logger.info("[TALKNET_DEVICE] device=cpu reason=torch_not_installed detail=%s", exc)
         return InferenceDevice(device="cpu", backend="cpu", available=True,
                                name="CPU", reason="torch_not_installed")
     cuda = _cuda_info(torch)

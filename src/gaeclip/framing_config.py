@@ -204,7 +204,7 @@ class FramingConfig:
     # profile class while staying above the torso-FP/noise tail (~0.29).
     # Low-conf boxes still score through confidence-weighted evidence,
     # so they inform presence without electing leaders on their own.
-    face_detection_min_confidence: float = 0.4
+    face_detection_min_confidence: float = 0.35
     # -- speaker scoring (Phase 2 fusion; modifiers, not votes) ---------
     speaker_weight_visual: float = 0.55
     speaker_weight_audio: float = 0.35
@@ -222,7 +222,7 @@ class FramingConfig:
     # camera; the manager re-acquires instead.
     anchor_stale_after_ms: int = 1000
     force_switch_score_margin: float = 0.40
-    speaker_activation_threshold: float = 0.28
+    speaker_activation_threshold: float = 0.24
     speaker_switch_threshold: float = 0.33
     score_smoothing_alpha: float = 0.35
     # Unseen-speaker decay per timeline window (0-1): smoothed scores of
@@ -242,8 +242,8 @@ class FramingConfig:
     # Tuned on a synthetic noisy walker (0.2->0.8 over 8s @0.5s sampling):
     # mean lag Kalman ~0.012 vs EMA(0.2) ~0.22, zero step overshoot.
     kalman_process_noise: float = 1e-3
-    kalman_measurement_noise: float = 2e-2
-    kalman_velocity_decay: float = 0.7
+    kalman_measurement_noise: float = 5e-2
+    kalman_velocity_decay: float = 0.85
     # -- acquisition easing (fallback/restore/scene-start only) ---------
     # 400ms: responsive shorts pacing (was 600).
     easing_ms: int = 400
@@ -252,8 +252,8 @@ class FramingConfig:
     # Deadzone: ignore target wander below these (normalized units);
     # vertical gate is wider (headroom stability). Exits ease over
     # exit_ease_s instead of snapping (kills hold-then-pop stutter).
-    framing_deadzone_x: float = 0.04
-    framing_deadzone_y: float = 0.06
+    framing_deadzone_x: float = 0.02
+    framing_deadzone_y: float = 0.03
     framing_deadzone_exit_ease_s: float = 1.0
     # Safety rails (only bind on glitches/teleports; deliberate eased
     # transitions are exempt). Units per second.
@@ -268,10 +268,10 @@ class FramingConfig:
     # same-timestamp boundary pair (renderer holds each side: no pan
     # frames); "ease" keeps the legacy eased substeps. Roll back via
     # FRAMING_TRANSITION_STYLE=ease without a rebuild.
-    transition_style: str = "cut"
+    transition_style: str = "ease"
     # Speaker-switch easing window (timeline SWITCH only, ease style;
     # scene cuts stay hard cuts). 400ms: responsive shorts pacing (was 650).
-    switch_transition_ms: int = 400
+    switch_transition_ms: int = 600
     switch_transition_steps: int = 8
     # Jump-event threshold (normalized units between consecutive keyframes,
     # same scene): telemetry tripwire, not a filter.
@@ -285,7 +285,7 @@ class FramingConfig:
     output_fps_max: float = 60.0
 
     # -- adaptive merge (Phase 1 fix for trajectory collapse) -----------
-    trajectory_sample_sec: float = 0.5
+    trajectory_sample_sec: float = 0.25
     max_merge_position_delta: float = 0.03   # normalized units (~3% width)
     max_merge_time_gap: float = 0.75         # seconds; larger gap forces split
     max_merge_scale_delta: float = 0.02      # reserved (crop size fixed in P1)
@@ -394,7 +394,7 @@ class FramingConfig:
             two_speaker_min_score=_getenv_float(prefix + "TWO_SPEAKER_MIN_SCORE", 0.55),
             two_speaker_max_gap_ratio=_getenv_float(prefix + "TWO_SPEAKER_MAX_GAP_RATIO", 0.50),
             person_presence_min_visibility=_getenv_float(prefix + "PERSON_PRESENCE_MIN_VISIBILITY", 0.5),
-            face_detection_min_confidence=_getenv_float(prefix + "FACE_DETECTION_MIN_CONFIDENCE", 0.4),
+            face_detection_min_confidence=_getenv_float(prefix + "FACE_DETECTION_MIN_CONFIDENCE", 0.35),
             speaker_weight_visual=_getenv_float(prefix + "SPEAKER_WEIGHT_VISUAL", 0.55),
             speaker_weight_audio=_getenv_float(prefix + "SPEAKER_WEIGHT_AUDIO", 0.35),
             speaker_weight_continuity=_getenv_float(prefix + "SPEAKER_WEIGHT_CONTINUITY", 0.10),
@@ -408,7 +408,7 @@ class FramingConfig:
             no_speaker_fallback_ms=_getenv_int(prefix + "NO_SPEAKER_FALLBACK_MS", 1800),
             anchor_stale_after_ms=_getenv_int(prefix + "ANCHOR_STALE_AFTER_MS", 1000),
             force_switch_score_margin=_getenv_float(prefix + "FORCE_SWITCH_SCORE_MARGIN", 0.40),
-            speaker_activation_threshold=_getenv_float(prefix + "SPEAKER_ACTIVATION_THRESHOLD", 0.28),
+            speaker_activation_threshold=_getenv_float(prefix + "SPEAKER_ACTIVATION_THRESHOLD", 0.24),
             speaker_switch_threshold=_getenv_float(prefix + "SPEAKER_SWITCH_THRESHOLD", 0.33),
             score_smoothing_alpha=_getenv_float(prefix + "SCORE_SMOOTHING_ALPHA", 0.35),
             score_unseen_decay=_getenv_float(prefix + "SCORE_UNSEEN_DECAY", 0.9),
@@ -416,20 +416,20 @@ class FramingConfig:
             max_step=_getenv_float(prefix + "MAX_STEP", 0.06),
             min_framing_movement=_getenv_float(prefix + "MIN_FRAMING_MOVEMENT", 0.012),
             kalman_process_noise=_getenv_float(prefix + "KALMAN_PROCESS_NOISE", 1e-3),
-            kalman_measurement_noise=_getenv_float(prefix + "KALMAN_MEASUREMENT_NOISE", 2e-2),
-            kalman_velocity_decay=_getenv_float(prefix + "KALMAN_VELOCITY_DECAY", 0.7),
+            kalman_measurement_noise=_getenv_float(prefix + "KALMAN_MEASUREMENT_NOISE", 5e-2),
+            kalman_velocity_decay=_getenv_float(prefix + "KALMAN_VELOCITY_DECAY", 0.85),
             easing_ms=_getenv_int(prefix + "EASING_MS", 400),
             easing_waypoint_sec=_getenv_float(prefix + "EASING_WAYPOINT_SEC", 0.25),
-            framing_deadzone_x=_getenv_float(prefix + "FRAMING_DEADZONE_X", 0.04),
-            framing_deadzone_y=_getenv_float(prefix + "FRAMING_DEADZONE_Y", 0.06),
+            framing_deadzone_x=_getenv_float(prefix + "FRAMING_DEADZONE_X", 0.02),
+            framing_deadzone_y=_getenv_float(prefix + "FRAMING_DEADZONE_Y", 0.03),
             framing_deadzone_exit_ease_s=_getenv_float(prefix + "FRAMING_DEADZONE_EXIT_EASE_S", 1.0),
             max_crop_velocity=_getenv_float(prefix + "MAX_CROP_VELOCITY", 0.6),
             max_crop_acceleration=_getenv_float(prefix + "MAX_CROP_ACCELERATION", 3.0),
             min_scale_change=_getenv_float(prefix + "MIN_SCALE_CHANGE", 0.01),
             max_zoom_speed=_getenv_float(prefix + "MAX_ZOOM_SPEED", 0.5),
-            switch_transition_ms=_getenv_int(prefix + "SWITCH_TRANSITION_MS", 400),
+            switch_transition_ms=_getenv_int(prefix + "SWITCH_TRANSITION_MS", 600),
             switch_transition_steps=_getenv_int(prefix + "SWITCH_TRANSITION_STEPS", 8),
-            transition_style=_getenv_str(prefix + "TRANSITION_STYLE", "cut"),
+            transition_style=_getenv_str(prefix + "TRANSITION_STYLE", "ease"),
             jump_threshold=_getenv_float(prefix + "JUMP_THRESHOLD", 0.15),
             output_fps_mode=_getenv_str(prefix + "OUTPUT_FPS_MODE", "source"),
             output_fps_fallback=_getenv_float(prefix + "OUTPUT_FPS_FALLBACK", 30.0),
@@ -437,7 +437,7 @@ class FramingConfig:
             output_fps_max=_getenv_float(prefix + "OUTPUT_FPS_MAX", 60.0),
             headroom_factor=_getenv_float(prefix + "HEADROOM_FACTOR", 0.18),
             safe_margin=_getenv_float(prefix + "SAFE_MARGIN", 0.06),
-            trajectory_sample_sec=_getenv_float(prefix + "TRAJECTORY_SAMPLE_SEC", 0.5),
+            trajectory_sample_sec=_getenv_float(prefix + "TRAJECTORY_SAMPLE_SEC", 0.25),
             max_merge_position_delta=_getenv_float(prefix + "MAX_MERGE_POSITION_DELTA", 0.03),
             max_merge_time_gap=_getenv_float(prefix + "MAX_MERGE_TIME_GAP", 0.75),
             max_merge_scale_delta=_getenv_float(prefix + "MAX_MERGE_SCALE_DELTA", 0.02),

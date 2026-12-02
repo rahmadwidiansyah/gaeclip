@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
 from .errors import ExternalCommandError
 from .visual import BoundingBox, FaceObservation
+
+_MEDIAPIPE_TLS = threading.local()
 
 
 def torch_accelerator() -> str:
@@ -73,8 +76,8 @@ class MediaPipeFaceDetector:
 
     def __init__(
         self,
-        model_path: str = "models/blaze_face_short_range.tflite",
-        min_detection_confidence: float = 0.4,
+        model_path: str = "models/blaze_face_full_range.tflite",
+        min_detection_confidence: float = 0.35,
     ):
         mp = _require("mediapipe", "vision")
         path = Path(model_path)
@@ -85,9 +88,11 @@ class MediaPipeFaceDetector:
         options = mp.tasks.vision.FaceDetectorOptions(
             base_options=mp.tasks.BaseOptions(model_asset_path=str(path)),
             min_detection_confidence=min_detection_confidence,
+            running_mode=mp.tasks.vision.RunningMode.IMAGE,
         )
         self._mp = mp
         self._detector = mp.tasks.vision.FaceDetector.create_from_options(options)
+        self._stateless = True
 
     def detect(self, frame: Any, timestamp: float) -> list[FaceObservation]:
         height, width = frame.shape[:2]
@@ -97,10 +102,21 @@ class MediaPipeFaceDetector:
         )
         result = self._detector.detect(image)
         observations = []
+        # Box sanity: reject torso/body false positives. Faces are at most
+        # ~1.6× wider than tall (extreme profile); anything flatter is almost
+        # certainly a human body part misdetected as face.
+        min_face_aspect = 0.55  # height/width; torso boxes often < 0.4
         for index, detection in enumerate(result.detections or []):
             box = detection.bounding_box
-            x, y = max(0, box.origin_x / width), max(0, box.origin_y / height)
-            w, h = min(1 - x, box.width / width), min(1 - y, box.height / height)
+            x = max(0, box.origin_x / width)
+            y = max(0, box.origin_y / height)
+            w = min(1 - x, box.width / width)
+            h = min(1 - y, box.height / height)
+            if w <= 0 or h <= 0:
+                continue
+            aspect = h / w if w > 0 else 0.0
+            if aspect < min_face_aspect:
+                continue
             observations.append(FaceObservation(
                 timestamp=timestamp,
                 speaker_id=f"face-{index:03d}",
@@ -109,6 +125,49 @@ class MediaPipeFaceDetector:
                 confidence=float(detection.categories[0].score),
             ))
         return observations
+
+    def close(self) -> None:
+        try:
+            self._detector.close()
+        except Exception:
+            pass
+
+
+def get_thread_local_mediapipe_detector(
+    model_path: str = "models/blaze_face_full_range.tflite",
+    min_detection_confidence: float = 0.35,
+) -> MediaPipeFaceDetector:
+    """Thread-local stateless (RunningMode.IMAGE) MediaPipe detector cache.
+
+    Avoids re-loading the TFLite model/XNNPACK delegate per clip while keeping
+    each worker thread isolated and timestamp-stateless across clips.
+    """
+    cache: dict[tuple[str, float], MediaPipeFaceDetector] | None = getattr(
+        _MEDIAPIPE_TLS, "detectors", None
+    )
+    if cache is None:
+        cache = {}
+        _MEDIAPIPE_TLS.detectors = cache
+    key = (str(Path(model_path)), round(float(min_detection_confidence), 4))
+    detector = cache.get(key)
+    if detector is None:
+        detector = MediaPipeFaceDetector(
+            model_path=model_path,
+            min_detection_confidence=min_detection_confidence,
+        )
+        cache[key] = detector
+    return detector
+
+
+def close_thread_local_mediapipe_detectors() -> None:
+    cache: dict[tuple[str, float], MediaPipeFaceDetector] | None = getattr(
+        _MEDIAPIPE_TLS, "detectors", None
+    )
+    if not cache:
+        return
+    for detector in cache.values():
+        detector.close()
+    cache.clear()
 
 
 class TorchScriptActiveSpeakerScorer:
