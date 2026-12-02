@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import logging
 import subprocess
+import threading
+from collections import deque
 from dataclasses import dataclass
 from typing import Iterator
 
@@ -87,6 +89,30 @@ def iter_analysis_frames(video_path: str, fps: float = 6.0,
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdout is not None
+    # Drain stderr on a bounded ring buffer. Without a reader, ffmpeg can
+    # block forever once the pipe fills (~64KB); keeping the tail still gives
+    # us a real diagnostic when the decoder exits with no frames.
+    err_tail: deque[bytes] = deque(maxlen=30)
+
+    def _drain_stderr() -> None:
+        pipe = proc.stderr
+        if pipe is None:
+            return
+        try:
+            for chunk in iter(lambda: pipe.readline(), b""):
+                if chunk:
+                    err_tail.append(chunk)
+        except Exception:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    drainer = threading.Thread(target=_drain_stderr, name="ffmpeg-stderr-drain",
+                               daemon=True)
+    drainer.start()
     frame_bytes = analysis_w * analysis_h * 3
     index = 0
     produced = 0
@@ -119,9 +145,15 @@ def iter_analysis_frames(video_path: str, fps: float = 6.0,
             proc.wait(timeout=5)
         except Exception:
             pass
+        drainer.join(timeout=2)
+    stderr_text = b"".join(err_tail).decode("utf-8", errors="replace").strip()
     if produced == 0:
         from .errors import ExternalCommandError
-        raise ExternalCommandError(f"No decodable frames in {video_path}")
+        detail = f": {stderr_text[-2000:]}" if stderr_text else ""
+        raise ExternalCommandError(f"No decodable frames in {video_path}{detail}")
+    if proc.returncode not in (0, None) and stderr_text:
+        logger.warning("[FRAMING_STREAM] ffmpeg exit=%s stderr=%s",
+                       proc.returncode, stderr_text[-2000:])
 
 
 def rss_mb() -> float:
