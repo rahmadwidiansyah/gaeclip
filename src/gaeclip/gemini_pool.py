@@ -1196,9 +1196,27 @@ def build_pool_context(client: object | None,
 
 def default_transport(api_key: str, model: str, contents: object,
                       timeout_ms: int, temperature: float = 0.2,
-                      max_output_tokens: int | None = None):
+                      max_output_tokens: int | None = None,
+                      system_instruction: str | None = None,
+                      response_schema: object | None = None):
     """One attempt with a strictly scoped SDK client (never shared/closed)."""
+    import inspect
     from .gemini_service import generate_content
+
+    extra: dict[str, object] = {}
+    if system_instruction is not None or response_schema is not None:
+        try:
+            sig = inspect.signature(generate_content)
+            accepts_var = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            )
+            if system_instruction is not None and (accepts_var or "system_instruction" in sig.parameters):
+                extra["system_instruction"] = system_instruction
+            if response_schema is not None and (accepts_var or "response_schema" in sig.parameters):
+                extra["response_schema"] = response_schema
+        except (TypeError, ValueError):
+            pass
 
     return generate_content(
         api_key=api_key,
@@ -1207,6 +1225,7 @@ def default_transport(api_key: str, model: str, contents: object,
         timeout_seconds=max(1, int(timeout_ms / 1000)),
         temperature=temperature,
         max_output_tokens=max_output_tokens,
+        **extra,
     )
 
 
@@ -1220,6 +1239,8 @@ def generate_via_pool(
     job_id: str | None = None,
     temperature: float = 0.2,
     max_output_tokens: int | None = None,
+    system_instruction: str | None = None,
+    response_schema: object | None = None,
     sleep_fn=time.sleep,
     clock=time.monotonic,
     transport=None,
@@ -1233,7 +1254,9 @@ def generate_via_pool(
             return transport(provider_id, model_id, attempt)
         return default_transport(
             keys.get(provider_id, ""), model_id, contents,
-            config.request_timeout_ms, temperature, max_output_tokens)
+            config.request_timeout_ms, temperature, max_output_tokens,
+            system_instruction=system_instruction,
+            response_schema=response_schema)
 
     return execute_pool(
         providers, task_type=task_type, request_fn=request_fn,

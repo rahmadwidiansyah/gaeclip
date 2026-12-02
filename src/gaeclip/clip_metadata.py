@@ -74,6 +74,7 @@ def generate_clip_metadata_safe(
     client: Any,
     settings: Any,
     ai_chain: list[str] | None,
+    pool_ctx: Any | None = None,
 ) -> dict[str, Any]:
     """Like :func:`generate_clip_metadata` but never raises for metadata
     problems (only ``CancelledError`` propagates). Ultimate failure yields
@@ -82,7 +83,8 @@ def generate_clip_metadata_safe(
 
     try:
         return generate_clip_metadata(
-            ctx, client=client, settings=settings, ai_chain=ai_chain)
+            ctx, client=client, settings=settings, ai_chain=ai_chain,
+            pool_ctx=pool_ctx)
     except CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 — render must survive
@@ -100,6 +102,7 @@ def generate_clip_metadata(
     client: Any,
     settings: Any,
     ai_chain: list[str] | None,
+    pool_ctx: Any | None = None,
 ) -> dict[str, Any]:
     """Generate ``{description, hashtags, source, provider, model, updated_at}``.
 
@@ -110,6 +113,8 @@ def generate_clip_metadata(
     from .errors import CancelledError
     from .social.metadata import (
         DESCRIPTION_MAX_CHARS,
+        METADATA_SCHEMA_DESC_ONLY,
+        _call_kwargs_supported,
         _generate_via_gemini,
         _normalize_hashtags,
         _parse_metadata_json,
@@ -129,17 +134,23 @@ def generate_clip_metadata(
         "transcript": ctx.span_text,
         "user_title": "",
     }
-    prompt = build_metadata_prompt(context)
+    prompt_kwargs = _call_kwargs_supported(build_metadata_prompt, {"include_title": False})
+    prompt = build_metadata_prompt(context, **prompt_kwargs)
 
     source = METADATA_SOURCE_FALLBACK
     provider_id: str | None = None
     model: str | None = None
     fresh: dict[str, Any] | None = None
     try:
+        gen_extra = _call_kwargs_supported(
+            _generate_via_gemini,
+            {"pool_ctx": pool_ctx, "response_schema": METADATA_SCHEMA_DESC_ONLY},
+        )
         raw, provider_id, model = _generate_via_gemini(
             prompt, client=client, settings=settings,
-            job_id=ctx.job_id, ai_chain=ai_chain)
-        parsed = _parse_metadata_json(raw)
+            job_id=ctx.job_id, ai_chain=ai_chain, **gen_extra)
+        parse_extra = _call_kwargs_supported(_parse_metadata_json, {"require_title": False})
+        parsed = _parse_metadata_json(raw, **parse_extra)
         # Title already exists from curation; keep it as the anchor and only
         # require description + hashtags from this response.
         parsed["description"] = re.sub(r"\s+", " ", parsed["description"]).strip()

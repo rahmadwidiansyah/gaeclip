@@ -538,6 +538,9 @@ def discover_heuristic_pool(
     for number, (start_index, end_index) in enumerate(spans, start=1):
         start_line, end_line = lines[start_index], lines[end_index]
         text = " ".join(line.text for line in lines[start_index:end_index + 1])
+        from .titles import hook_title_from_text
+
+        title = hook_title_from_text(text)
         final, parts = score_candidate(text, start_line.start, end_line.end,
                                        total_duration)
         candidate_id = f"c{number:06d}"
@@ -549,7 +552,7 @@ def discover_heuristic_pool(
             "end_line_id": end_line.line_id,
             "start": start_line.start,
             "end": end_line.end,
-            "title": text[:120],
+            "title": title,
             "reason": f"Transcript heuristic fallback (score {final:.2f})",
             "score": round(final, 3),
             "source": "heuristic",

@@ -1,9 +1,25 @@
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 from .errors import CancelledError, ExternalCommandError
 from .subtitles import Cue, normalize_cues
+
+_WHISPER_LOCK = threading.Lock()
+_WHISPER_CACHE: dict[tuple[int, str, str, str], object] = {}
+
+
+def _get_whisper_model(whisper_cls, model_name: str, device: str = "auto",
+                       compute_type: str = "int8"):
+    key = (id(whisper_cls), model_name, device, compute_type)
+    with _WHISPER_LOCK:
+        model = _WHISPER_CACHE.get(key)
+        if model is None:
+            _WHISPER_CACHE.clear()
+            model = whisper_cls(model_name, device=device, compute_type=compute_type)
+            _WHISPER_CACHE[key] = model
+        return model
 
 
 def _ensure_av_compat() -> None:
@@ -73,7 +89,7 @@ def transcribe_with_whisper(
             "No subtitles found and faster-whisper is not installed; "
             "install gaeclip[transcription]"
         ) from exc
-    model = WhisperModel(model_name, device="auto", compute_type="int8")
+    model = _get_whisper_model(WhisperModel, model_name, device="auto", compute_type="int8")
     segments, info = model.transcribe(str(source), language=language, vad_filter=True)
     if total_duration is None:
         try:

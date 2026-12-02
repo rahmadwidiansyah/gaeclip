@@ -100,6 +100,19 @@ def close_client(client: Any) -> None:
         pass
 
 
+def _is_schema_unsupported_error(exc: BaseException) -> bool:
+    """True when Gemini rejected response_schema (400 / invalid_argument / unsupported)."""
+    text = str(exc).lower()
+    code = getattr(exc, "code", None)
+    try:
+        status = int(code) if code is not None else None
+    except (TypeError, ValueError):
+        status = None
+    if status == 400 or "invalid_argument" in text or "response_schema" in text or "schema" in text:
+        return any(tok in text for tok in ("schema", "unsupported", "not supported", "invalid_argument", "400"))
+    return False
+
+
 def generate_content(
     api_key: str,
     model: str,
@@ -108,6 +121,8 @@ def generate_content(
     max_output_tokens: int | None = None,
     temperature: float = 0.2,
     response_mime_type: str = "application/json",
+    system_instruction: str | None = None,
+    response_schema: Any | None = None,
 ) -> Any:
     """Generate content with a strictly scoped client.
 
@@ -115,6 +130,8 @@ def generate_content(
     frame for the whole call and is closed only after the response is
     materialized. Used by AI curation so workers never reuse a dead client.
     ``max_output_tokens=None`` preserves the previous behavior (no cap).
+    When ``response_schema`` is rejected by an older/third-party model,
+    automatically retries once with ``response_mime_type`` only.
     """
     if not (api_key or "").strip():
         raise ValueError("No Gemini API key configured")
@@ -124,13 +141,31 @@ def generate_content(
     }
     if max_output_tokens is not None:
         config["max_output_tokens"] = max_output_tokens
+    if system_instruction:
+        config["system_instruction"] = system_instruction
+    if response_schema is not None:
+        config["response_schema"] = response_schema
     client = build_client(api_key.strip(), timeout_seconds)
     try:
-        return client.models.generate_content(
-            model=model.strip(),
-            contents=contents,
-            config=config,
-        )
+        try:
+            return client.models.generate_content(
+                model=model.strip(),
+                contents=contents,
+                config=config,
+            )
+        except Exception as exc:
+            if response_schema is not None and _is_schema_unsupported_error(exc):
+                logger.info(
+                    "Gemini model=%s rejected response_schema; retrying with response_mime_type only",
+                    model.strip(),
+                )
+                fallback_config = {k: v for k, v in config.items() if k != "response_schema"}
+                return client.models.generate_content(
+                    model=model.strip(),
+                    contents=contents,
+                    config=fallback_config,
+                )
+            raise
     finally:
         close_client(client)
 

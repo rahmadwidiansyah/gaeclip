@@ -256,10 +256,27 @@ def av_correlation(lip_series: list[tuple[float, float]],
 
 def window_median(series: list[tuple[float, float]],
                   now: float,
-                  window_ms: int) -> float | None:
-    """Median of values inside the trailing window; None when empty."""
+                  window_ms: int,
+                  end: int | None = None) -> float | None:
+    """Median of values inside the trailing window; None when empty.
+
+    ``end`` optionally limits the scan to ``series[:end]`` using a backward
+    walk (series must be time-sorted), which keeps per-window cost proportional
+    to the window size instead of the whole series.
+    """
     window_s = window_ms / 1000.0
-    values = [v for t, v in series if now - window_s - 1e-9 <= t <= now + 1e-9]
+    lo = now - window_s - 1e-9
+    hi = now + 1e-9
+    if end is None:
+        values = [v for t, v in series if lo <= t <= hi]
+    else:
+        values = []
+        for idx in range(min(end, len(series)) - 1, -1, -1):
+            t, v = series[idx]
+            if t < lo:
+                break
+            if t <= hi:
+                values.append(v)
     if not values:
         return None
     ordered = sorted(values)

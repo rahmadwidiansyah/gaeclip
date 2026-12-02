@@ -599,23 +599,6 @@ def create_app():
         }
 
     # -- Gemini provider pool (multi key x multi model) --------------------
-    @app.get("/api/v1/settings/ai/selection")
-    def get_ai_selection():
-        """Effective chain (automatic policy or validated manual prefs)."""
-        from .ai_models import cached_snapshot, describe_selection, prefs_from_service
-
-        service = AppSettings(client)
-        prefs = prefs_from_service(service)
-        api_key = str(service.get("GEMINI_API_KEY") or "")
-        snap = cached_snapshot(client, api_key) if api_key else None
-        return {
-            "provider": "gemini",
-            "prefs": prefs.to_dict(),
-            "selection": describe_selection(prefs, snap),
-            "registry": {"source": snap.source if snap else "none",
-                         "counts": snap.counts() if snap else {}},
-        }
-
     def _pool_store():
         from .gemini_pool import ProviderStore
 

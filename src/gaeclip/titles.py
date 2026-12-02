@@ -160,9 +160,13 @@ def hook_title_from_text(span_text: str, limit: int = TITLE_MAX_LEN,
     excluded = set(exclude)
     for sentence in ranked:
         candidate = smart_truncate(sentence.rstrip("."), limit)
+        if candidate and candidate[:1].islower():
+            candidate = candidate[:1].upper() + candidate[1:]
         if candidate and title_signature(candidate) not in excluded:
             return candidate
     best = smart_truncate(ranked[0].rstrip("."), limit)
+    if best and best[:1].islower():
+        best = best[:1].upper() + best[1:]
     return best or "Momen Menarik Ini"
 
 
